@@ -1,0 +1,38 @@
+# Helios Platform — standing rules for Claude Code
+
+Helios is a senior-led fund administration service. This platform is its engine. We compete on **accuracy and time**: errors must be structurally hard to make, and routine work must be generated, not assembled.
+
+Read `docs/SPEC.md` before starting any task. The acceptance scenario in `tests/acceptance/m1-scenario.yaml` is the definition of done for Milestone 1.
+
+## Non-negotiable rules
+
+1. **Money is integer cents.** Never use floating point for amounts. Store and compute in cents (`bigint`); format only at the edge.
+2. **Journals balance or they don't post.** Debits = credits to the cent, every line names a valid account, the period is open.
+3. **Posting is all-or-nothing.** One database transaction per journal set. No partial calls, distributions or allocations — ever.
+4. **The ledger is append-only.** Never UPDATE or DELETE posted journals or journal lines. Corrections are a reversing journal plus a replacement, linked to the original with a reason.
+5. **Balances are derived, never typed.** Every balance (drawn, undrawn, capital account, cash) is a sum of posted lines. No editable balance columns.
+6. **Maker-checker in code.** Anything that moves money or reaches an investor needs an approver who is not the preparer. Enforce it in the domain layer and in tests.
+7. **Locked periods are locked.** No posting into a locked period. Reopening needs a second approver and an audit entry.
+8. **Every change is audited.** Who, when, what, before, after — append-only.
+9. **Engines are pure.** Allocation and close engines take ledger state + inputs and return a proposed result. Validation runs on the proposal. Only a validated proposal is posted.
+10. **Rounding is explicit.** Allocate in cents; put any residual on the largest allocation and flag the line. Totals must reconcile exactly.
+
+## Domain rules (decided by Ben)
+
+- A **commitment** is a fixed dollar amount to the **fund**, not to a vehicle.
+- The GP decides the split across **vehicles** (LP, trusts) **call by call**. Every active, approved commitment participates in every vehicle component pro rata to commitment.
+- A **position** = commitment × vehicle. It records where called capital actually sits. Undrawn exists only on the commitment: commitment − net called across all positions (+ recallable distributions).
+- **Distributions** from a vehicle are allocated by each investor's net contributed capital **in that vehicle**, not by commitment.
+- Equalisation for late closers (later milestone) must be per vehicle.
+
+## How we work
+
+- **Tests first.** Each build step starts by making the relevant part of the acceptance scenario a failing test.
+- **Small changes.** One build step per pull request. Ben reviews the financial logic; explain journals and allocations in plain language in the PR description.
+- **Ask, don't guess, on accounting treatment.** If a rule isn't in `docs/SPEC.md` or this file, stop and ask Ben.
+- **No real investor data** in the repo, fixtures, logs or screenshots. Test data only.
+- **Australian conventions:** AUD, en-AU dates (DD/MM/YYYY in documents), Australia/Sydney time zone; hosting and data in an Australian region.
+
+## Open decisions (see docs/SPEC.md)
+
+Language/framework (leaning TypeScript), hosting, books of record (own GL vs Xero), quarter-end allocation basis (leaning time-weighted), trust vehicles units vs capital accounts. Do not lock these in without Ben's confirmation.
