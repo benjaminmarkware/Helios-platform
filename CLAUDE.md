@@ -33,6 +33,11 @@ Read `docs/SPEC.md` before starting any task. The acceptance scenario in `tests/
 - **No real investor data** in the repo, fixtures, logs or screenshots. Test data only.
 - **Australian conventions:** AUD, en-AU dates (DD/MM/YYYY in documents), Australia/Sydney time zone; hosting and data in an Australian region.
 
+## Decided
+
+- **Language:** TypeScript throughout (decided by Ben, 28 Nov 2026).
+- **Database:** PostgreSQL, hosted in Sydney (AWS ap-southeast-2 region or equivalent); data stays in Australia (decided by Ben, 28 Nov 2026). Managed provider to be chosen before first deployment; local development uses Postgres in Docker.
+
 ## Open decisions (see docs/SPEC.md)
 
-Language/framework (leaning TypeScript), hosting, books of record (own GL vs Xero), quarter-end allocation basis (leaning time-weighted), trust vehicles units vs capital accounts. Do not lock these in without Ben's confirmation.
+Managed Postgres provider, books of record (own GL vs Xero), quarter-end allocation basis (leaning time-weighted), trust vehicles units vs capital accounts. Do not lock these in without Ben's confirmation.

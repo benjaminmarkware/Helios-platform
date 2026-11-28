@@ -166,8 +166,8 @@ After Milestone 1: Xero sync vs own GL, fee and waterfall engines, unit register
 
 | Decision | Options | Leaning | Needed by |
 | --- | --- | --- | --- |
-| Language and framework | TypeScript or Python | TypeScript | Step 1 |
-| Hosting and data residency | Managed Postgres + managed app platform | Australian region, managed only | Step 1 |
+| Language and framework | **Decided 28 Nov 2026: TypeScript** | — | Step 1 |
+| Hosting and data residency | **Decided 28 Nov 2026: PostgreSQL in Sydney**; managed provider still to choose | Managed services only | Provider before first deployment |
 | Books of record | Full GL in Helios, or Xero GL + Helios sub-ledger | Full GL in Helios, Xero sync optional | After M1 |
 | Quarter-end allocation basis | Time-weighted capital, or opening capital + flows | Time-weighted | Step 6 |
 | Trust vehicles | Units from start, or capital accounts first | Capital accounts first; unit register before Luna | Step 3 |
