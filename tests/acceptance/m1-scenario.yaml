@@ -1,0 +1,86 @@
+# Milestone 1 acceptance scenario — the definition of done.
+# Language-neutral: the test harness (chosen with the stack) loads this file and asserts every expected value.
+# All amounts are AUD in cents. Expected values must match exactly.
+
+fund:
+  name: Test Fund I
+  currency: AUD
+  vehicles:
+    - { code: LP,  name: Test Fund I LP,      type: limited_partnership, basis: capital_account }
+    - { code: TA,  name: Test Fund I Trust A, type: unit_trust,          basis: capital_account }
+    - { code: TB,  name: Test Fund I Trust B, type: unit_trust,          basis: capital_account }
+  commitments:              # fixed dollar promise to the FUND
+    - { investor: A, amount: 1200000000 }   # $12,000,000  (15%)
+    - { investor: B, amount: 2500000000 }   # $25,000,000  (31.25%)
+    - { investor: C, amount: 2000000000 }   # $20,000,000  (25%)
+    - { investor: D, amount: 1500000000 }   # $15,000,000  (18.75%)
+    - { investor: E, amount:  800000000 }   # $8,000,000   (10%)
+  total_commitments: 8000000000             # $80,000,000
+
+users:
+  preparer: preparer@test
+  approver: approver@test
+
+steps:
+  - id: step1_capital_call
+    type: capital_call
+    prepared_by: preparer@test
+    approved_by: approver@test
+    components:               # GP-chosen split across vehicles for this call
+      - { vehicle: LP, total: 500000000, purposes: { investment: 480000000, management_fee: 20000000 } }
+      - { vehicle: TA, total: 333333333, purposes: { investment: 333333333 } }
+      - { vehicle: TB, total: 100000000, purposes: { expenses: 100000000 } }
+    expect:
+      event_total: 933333333                # $9,333,333.33
+      investor_lines: 15
+      positions_created: 15
+      notices: 5                            # one combined notice per investor
+      lines:                                # cents, by vehicle then investor
+        LP: { A: 75000000, B: 156250000, C: 125000000, D: 93750000, E: 50000000 }
+        TA: { A: 50000000, B: 104166667, C: 83333333,  D: 62500000, E: 33333333 }
+        TB: { A: 15000000, B: 31250000,  C: 25000000,  D: 18750000, E: 10000000 }
+      rounding_residuals: 0
+      journals_balance_per_vehicle: true
+      undrawn_after:
+        A: 1060000000                       # $10,600,000.00
+
+  - id: step2_distribution
+    type: distribution
+    prepared_by: preparer@test
+    approved_by: approver@test
+    components:
+      - { vehicle: TA, total: 100000000, types: { return_of_capital: 100000000 }, recallable: 50000000 }
+    expect:
+      allocation_basis: net_contributed_capital_in_vehicle
+      lines:
+        TA: { A: 15000000, B: 31250000, C: 25000000, D: 18750000, E: 10000000 }
+      undrawn_after:
+        A: 1067500000                       # $10,675,000.00 (recallable share $75,000 added back)
+
+  - id: step3_quarter_end
+    type: quarter_end
+    note: >
+      P&L and valuation inputs to be specified with Ben before build step 6
+      (quarter-end allocation basis is an open decision). Expected outcomes below are the controls that must hold.
+    expect:
+      position_capital_equals_vehicle_equity: true
+      bank_tie_out_passes: true
+      investment_tie_out_passes: true
+      capital_statements_generated: 5
+      period_locked_only_after_all_checks: true
+
+  - id: step4_break_every_control       # each must be REFUSED with a clear reason and an audit entry
+    type: negative_tests
+    cases:
+      - self_approval_of_fund_event
+      - unbalanced_journal
+      - call_beyond_commitment
+      - edit_posted_journal
+      - post_into_locked_period
+      - issue_statement_with_failed_tie_out
+      - payment_to_unverified_bank_details
+
+service_levels:                          # recorded automatically during the run
+  - approval_to_notices_generated
+  - period_end_to_statements_locked
+  - restatements                         # target 0
