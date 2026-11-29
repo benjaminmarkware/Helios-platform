@@ -43,6 +43,8 @@ Read `docs/SPEC.md` before starting any task. The acceptance scenario in `tests/
 - **Quarter-end allocation basis:** each P&L category is allocated to positions by net contributed capital in that vehicle at period end. Closed-ended funds treat every investor as if they came in at first close, so there is no time-weighting; late closers are handled by equalisation (Milestone 2) (confirmed by Ben, 29 Nov 2026).
 - **Exclusions and excusals deferred to Milestone 2:** rare in practice; the allocation engine already takes an explicit participants list so they can narrow it later without a rebuild (confirmed by Ben, 29 Nov 2026).
 - **Periods lock only through an approved close:** prepared by one person, approved by another, and only if every close check passes; the database refuses any other lock.
+- **Financial year:** 1 July to 30 June; capital statements show the quarter, financial year to date and since inception (decided by Ben, 29 Nov 2026).
+- **Nil or negative capital accounts are allowed without a warning** at close or on statements (decided by Ben, 29 Nov 2026).
 - **Database:** PostgreSQL, hosted in Sydney (AWS ap-southeast-2 region or equivalent); data stays in Australia (decided by Ben, 28 Nov 2026). Managed provider to be chosen before first deployment; local development uses Postgres in Docker.
 
 ## Open decisions (see docs/SPEC.md)

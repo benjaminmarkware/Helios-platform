@@ -89,7 +89,7 @@ steps:
       position_capital_equals_vehicle_equity: true
       bank_tie_out_passes: true
       investment_tie_out_passes: true
-      capital_statements_generated: 5
+      capital_statements_generated: 5       # quarter, financial year to date (from 01/07/2026) and since inception
       period_locked_only_after_all_checks: true
 
   - id: step4_break_every_control       # each must be REFUSED with a clear reason and an audit entry

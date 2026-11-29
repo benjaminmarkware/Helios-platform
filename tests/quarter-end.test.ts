@@ -5,7 +5,7 @@ import { proposeAllocation, CloseEngineError } from '../src/engines/close.js';
 import { postCapitalCall } from '../src/engines/post-call.js';
 import { approveReceipts, callLinesOutstanding, recordReceipts, rejectReceipts } from '../src/engines/receipts.js';
 import { approve, createDraft, submitForApproval } from '../src/events/fund-events.js';
-import { buildCapitalStatements } from '../src/documents/capital-statement.js';
+import { buildCapitalStatements, financialYearStart } from '../src/documents/capital-statement.js';
 import { postJournals } from '../src/ledger/post.js';
 import { reopenPeriod, startClosing } from '../src/ledger/periods.js';
 import { createTestFund, makePool, type TestFund } from './helpers.js';
@@ -28,6 +28,15 @@ describe('allocation engine (pure)', () => {
   it('refuses a result when no investor has capital to receive it', () => {
     expect(() => proposeAllocation([{ accountId: 'EXP', role: 'fund_expenses', balanceCents: 100n }],
       [{ positionId: 'X', label: 'X', weightCents: 0n }], allocated)).toThrow(CloseEngineError);
+  });
+});
+
+describe('financial year (1 July to 30 June)', () => {
+  it('starts on the 1 July on or before the period end', () => {
+    expect(financialYearStart('2026-12-31')).toBe('2026-07-01');
+    expect(financialYearStart('2026-09-30')).toBe('2026-07-01');
+    expect(financialYearStart('2027-06-30')).toBe('2026-07-01');
+    expect(financialYearStart('2027-03-31')).toBe('2026-07-01');
   });
 });
 
@@ -122,6 +131,8 @@ describe('receipts and the quarter-end close', () => {
     const p = statements.find((s) => s.commitmentId === f.commitments.P)!;
     expect(p.total).toMatchObject({ contributionsCents: 25_000_00n, allocatedIncomeCents: 1_000_00n, closingCents: 26_000_00n });
     expect(p.undrawnCents).toBe(225_000_00n);
+    expect(p.yearStart).toBe('2026-07-01');
+    expect(p.yearToDate.total).toMatchObject({ openingCents: 0n, contributionsCents: 25_000_00n, closingCents: 26_000_00n });
   });
 
   it('after reopening, a new close allocates only what is new', async () => {

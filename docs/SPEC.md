@@ -114,7 +114,7 @@ Each computes a proposed result, validates it, then posts it as journals in one 
 1. **Capital call allocation** — GP sets each vehicle's amount and purpose split per call; every active, approved commitment participates pro rata to commitment; cent rounding with residual to largest allocation (flagged); blocks any over-draw across all vehicles; outputs lines, positions, call journals.
    Calls credit contributed capital whatever the purpose; fees and expenses are expensed when incurred (confirmed 29 Nov 2026).
 2. **Distribution allocation** — split by each investor's net contributed capital in that vehicle; recallable increases undrawn; outputs lines and distribution journals.
-3. **Quarter-end close** — allocate each P&L category to positions by net contributed capital in the vehicle at period end (decided 29 Nov 2026); outputs valuation and allocation journals, capital statements (quarter and since inception; YTD to follow), locked period.
+3. **Quarter-end close** — allocate each P&L category to positions by net contributed capital in the vehicle at period end (decided 29 Nov 2026); outputs valuation and allocation journals, capital statements (quarter, financial year to date from 1 July, since inception; decided 29 Nov 2026), locked period.
 
 ## Controls catalogue
 
