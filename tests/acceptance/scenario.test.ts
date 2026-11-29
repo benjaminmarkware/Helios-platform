@@ -298,6 +298,9 @@ describe('Milestone 1 end to end', () => {
     const closing = (name: string) => a.vehicles.find((v) => v.vehicleName.endsWith(name))!.closingCents;
     expect([closing('LP'), closing('Trust A'), closing('Trust B'), a.total.closingCents])
       .toEqual([c(exp.LP), c(exp.TA), c(exp.TB), c(exp.total)]);
+    // First quarter of the fund, inside FY2027: year to date equals the quarter.
+    expect(a.yearStart).toBe('2026-07-01');
+    expect(a.yearToDate.total.closingCents).toBe(c(exp.total));
     expect(a.undrawnCents).toBe(c(step('step2_distribution').expect.undrawn_after!.A!));
     const issued = await issueCapitalStatements(pool, {
       actor: f.approver, fundId: f.fundId, periodEnd: qe.period.end,
