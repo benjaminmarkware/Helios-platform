@@ -1,5 +1,6 @@
 import pg from 'pg';
 import { withActor } from '../src/db/actor.js';
+import { createStandardChart, type AccountRole } from '../src/ledger/chart.js';
 
 export const TEST_DATABASE_URL =
   process.env.TEST_DATABASE_URL ?? 'postgres://postgres@localhost:5432/helios_test';
@@ -26,20 +27,9 @@ export interface TestFund {
   preparer: string;
   approver: string;
   fundId: string;
-  vehicles: Record<'LP' | 'TA' | 'TB', { id: string; periodId: string; accounts: Record<string, string> }>;
+  vehicles: Record<'LP' | 'TA' | 'TB', { id: string; periodId: string; accounts: Record<AccountRole, string> }>;
   commitments: Record<string, string>; // investor label -> commitment id
 }
-
-/** The standard chart of accounts for Milestone 1 (spec: Ledger design). */
-const ACCOUNTS: Array<[code: string, name: string, type: string, role: string, requiresPosition: boolean]> = [
-  ['1000', 'Cash at bank', 'asset', 'cash', false],
-  ['1100', 'Capital call receivable', 'asset', 'call_receivable', false],
-  ['1200', 'Investments at cost', 'asset', 'investments_cost', false],
-  ['2000', 'Distributions payable', 'liability', 'distributions_payable', false],
-  ['3000', 'Contributed capital', 'equity', 'contributed_capital', true],
-  ['3100', 'Distributions - return of capital', 'equity', 'distributions_roc', true],
-  ['5000', 'Fund expenses', 'expense', 'fund_expenses', false],
-];
 
 /**
  * Creates a test fund with three vehicles (LP, Trust A, Trust B), a standard chart of accounts and an open
@@ -69,13 +59,7 @@ export async function createTestFund(
         `INSERT INTO vehicle (fund_id, code, name, vehicle_type, accounting_basis)
          VALUES ($1, $2, $3, $4, 'capital_account') RETURNING id`, [fundId, code, name, type],
       )).rows[0]!.id;
-      const accounts: Record<string, string> = {};
-      for (const [acode, aname, atype, role, reqPos] of ACCOUNTS) {
-        accounts[role] = (await c.query<{ id: string }>(
-          `INSERT INTO account (vehicle_id, code, name, account_type, role, requires_position)
-           VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`, [vid, acode, aname, atype, role, reqPos],
-        )).rows[0]!.id;
-      }
+      const accounts = await createStandardChart(c, vid);
       const periodId = (await c.query<{ id: string }>(
         `INSERT INTO period (vehicle_id, start_date, end_date) VALUES ($1, '2026-10-01', '2026-12-31') RETURNING id`,
         [vid],
