@@ -245,6 +245,13 @@ describe('admin interface: Milestone 1 scenario by hand', () => {
     expect((await one<{ status: string }>('SELECT status FROM period WHERE id = $1', [pid])).status).toBe('open');
   });
 
+  it('refused actions are listed for review', async () => {
+    const page = await alex.get('/refusals');
+    expect(page.text).toContain('does not balance');
+    expect(page.text).toContain('requestJournal');
+    expect((await pat.get(`/funds/${fundId}`)).text).toContain('Restatements (closed periods reopened): <strong>1</strong>');
+  });
+
   it('every page renders', async () => {
     const { id: journalId } = await one<{ id: string }>('SELECT id FROM journal WHERE vehicle_id = $1 LIMIT 1', [v.LP]);
     const { id: accountId } = await one<{ id: string }>(`SELECT id FROM account WHERE vehicle_id = $1 AND role = 'cash'`, [v.LP]);

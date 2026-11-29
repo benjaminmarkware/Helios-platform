@@ -1,5 +1,5 @@
 import type pg from 'pg';
-import { withActor } from '../db/actor.js';
+import { withActor, logRefusals } from '../db/actor.js';
 import type { Cents } from '../money.js';
 import { formatAud } from '../money.js';
 import { LedgerError } from './errors.js';
@@ -70,8 +70,10 @@ export function validatePosting(req: PostingRequest): void {
  * either every journal posts, or none does. Returns the new journal ids in the same order.
  */
 export async function postJournals(pool: pg.Pool, req: PostingRequest): Promise<string[]> {
-  validatePosting(req);
-  return withActor(pool, req.actor, (client) => insertJournals(client, req));
+  return logRefusals(pool, req.actor, 'postJournals', async () => {
+    validatePosting(req);
+    return withActor(pool, req.actor, (client) => insertJournals(client, req));
+  });
 }
 
 /** Same as postJournals, but inside a transaction the caller already holds (used by the engines). */
@@ -116,7 +118,9 @@ export async function reverseJournal(
   pool: pg.Pool,
   args: { actor: string; journalId: string; reason: string; preparedBy: string; approvedBy: string; date?: string },
 ): Promise<string> {
-  return withActor(pool, args.actor, (c) => reverseJournalIn(c, args));
+  return logRefusals(pool, args.actor, 'reverseJournal', async () => {
+    return withActor(pool, args.actor, (c) => reverseJournalIn(c, args));
+  });
 }
 
 /** Same as reverseJournal, inside a transaction the caller already holds. */

@@ -1,6 +1,6 @@
 import type pg from 'pg';
 import PDFDocument from 'pdfkit';
-import { withActor } from '../db/actor.js';
+import { withActor, logRefusals } from '../db/actor.js';
 import type { Cents } from '../money.js';
 import { formatAud } from '../money.js';
 import { FundEventError } from '../events/fund-events.js';
@@ -196,26 +196,28 @@ export async function issueCallNotices(
   pool: pg.Pool,
   args: { actor: string; eventId: string; store: DocumentStore },
 ): Promise<IssuedNotice[]> {
-  const notices = await buildCallNotices(pool, args.eventId);
-  const already = await pool.query(
-    "SELECT 1 FROM document WHERE document_type = 'call_notice' AND fund_event_id = $1 LIMIT 1", [args.eventId]);
-  if (already.rowCount) throw new FundEventError('invalid_state', 'Notices have already been issued for this call.');
+  return logRefusals(pool, args.actor, 'issueCallNotices', async () => {
+    const notices = await buildCallNotices(pool, args.eventId);
+    const already = await pool.query(
+      "SELECT 1 FROM document WHERE document_type = 'call_notice' AND fund_event_id = $1 LIMIT 1", [args.eventId]);
+    if (already.rowCount) throw new FundEventError('invalid_state', 'Notices have already been issued for this call.');
 
-  const rendered = await Promise.all(notices.map(async (n) => {
-    const bytes = await renderCallNoticePdf(n);
-    return { n, bytes, key: `call-notices/${args.eventId}/${n.commitmentId}.pdf`, hash: sha256(bytes) };
-  }));
-  for (const r of rendered) await args.store.put(r.key, r.bytes);
+    const rendered = await Promise.all(notices.map(async (n) => {
+      const bytes = await renderCallNoticePdf(n);
+      return { n, bytes, key: `call-notices/${args.eventId}/${n.commitmentId}.pdf`, hash: sha256(bytes) };
+    }));
+    for (const r of rendered) await args.store.put(r.key, r.bytes);
 
-  return withActor(pool, args.actor, async (c) => {
-    const issued: IssuedNotice[] = [];
-    for (const r of rendered) {
-      const id = (await c.query<{ id: string }>(
-        `INSERT INTO document (document_type, commitment_id, fund_event_id, storage_key, sha256, issued_by)
-         VALUES ('call_notice', $1, $2, $3, $4, $5) RETURNING id`,
-        [r.n.commitmentId, args.eventId, r.key, r.hash, args.actor])).rows[0]!.id;
-      issued.push({ documentId: id, commitmentId: r.n.commitmentId, storageKey: r.key, sha256: r.hash, totalCents: r.n.totalCents });
-    }
-    return issued;
+    return withActor(pool, args.actor, async (c) => {
+      const issued: IssuedNotice[] = [];
+      for (const r of rendered) {
+        const id = (await c.query<{ id: string }>(
+          `INSERT INTO document (document_type, commitment_id, fund_event_id, storage_key, sha256, issued_by)
+           VALUES ('call_notice', $1, $2, $3, $4, $5) RETURNING id`,
+          [r.n.commitmentId, args.eventId, r.key, r.hash, args.actor])).rows[0]!.id;
+        issued.push({ documentId: id, commitmentId: r.n.commitmentId, storageKey: r.key, sha256: r.hash, totalCents: r.n.totalCents });
+      }
+      return issued;
+    });
   });
 }

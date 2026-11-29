@@ -94,6 +94,8 @@ steps:
 
   - id: step4_break_every_control       # each must be REFUSED with a clear reason and an audit entry
     type: negative_tests
+    audit: control_refusal                # who tried, which action, when, and the reason shown; append-only
+    run_after: step3_quarter_end          # 2026-12-31 periods locked; a new quarter (2027-01-01 to 2027-03-31) is opened
     cases:
       - self_approval_of_fund_event
       - unbalanced_journal
@@ -106,4 +108,6 @@ steps:
 service_levels:                          # recorded automatically during the run
   - approval_to_notices_generated
   - period_end_to_statements_locked
-  - restatements                         # target 0
+  - restatements                         # target 0: closed and locked periods later reopened (Ben, 29 Nov 2026)
+targets:
+  statements_within_calendar_days_of_quarter_end: 30   # Ben, 29 Nov 2026: 31/12/2026 -> due 30/01/2027 (end of day, Sydney)

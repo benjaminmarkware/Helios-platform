@@ -1,6 +1,6 @@
 import type pg from 'pg';
 import PDFDocument from 'pdfkit';
-import { withActor } from '../db/actor.js';
+import { withActor, logRefusals } from '../db/actor.js';
 import type { Cents } from '../money.js';
 import { formatAud } from '../money.js';
 import { auDate } from './call-notice.js';
@@ -226,26 +226,28 @@ export async function issueCapitalStatements(
   pool: pg.Pool,
   args: { actor: string; fundId: string; periodEnd: string; store: DocumentStore },
 ): Promise<Array<{ documentId: string; commitmentId: string; storageKey: string; sha256: string; closingCents: Cents }>> {
-  const statements = await buildCapitalStatements(pool, args);
-  const ids = statements.map((s) => s.commitmentId);
-  const already = await pool.query(
-    "SELECT 1 FROM document WHERE document_type = 'capital_statement' AND period_end = $1 AND commitment_id = ANY($2) LIMIT 1",
-    [args.periodEnd, ids]);
-  if (already.rowCount) throw new StatementError('Statements have already been issued for this period.');
-  const rendered = await Promise.all(statements.map(async (s) => {
-    const bytes = await renderCapitalStatementPdf(s);
-    return { s, bytes, key: `capital-statements/${args.fundId}/${args.periodEnd}/${s.commitmentId}.pdf`, hash: sha256(bytes) };
-  }));
-  for (const r of rendered) await args.store.put(r.key, r.bytes);
-  return withActor(pool, args.actor, async (c) => {
-    const issued = [];
-    for (const r of rendered) {
-      const id = (await c.query<{ id: string }>(
-        `INSERT INTO document (document_type, commitment_id, period_end, storage_key, sha256, issued_by)
-         VALUES ('capital_statement', $1, $2, $3, $4, $5) RETURNING id`,
-        [r.s.commitmentId, args.periodEnd, r.key, r.hash, args.actor])).rows[0]!.id;
-      issued.push({ documentId: id, commitmentId: r.s.commitmentId, storageKey: r.key, sha256: r.hash, closingCents: r.s.total.closingCents });
-    }
-    return issued;
+  return logRefusals(pool, args.actor, 'issueCapitalStatements', async () => {
+    const statements = await buildCapitalStatements(pool, args);
+    const ids = statements.map((s) => s.commitmentId);
+    const already = await pool.query(
+      "SELECT 1 FROM document WHERE document_type = 'capital_statement' AND period_end = $1 AND commitment_id = ANY($2) LIMIT 1",
+      [args.periodEnd, ids]);
+    if (already.rowCount) throw new StatementError('Statements have already been issued for this period.');
+    const rendered = await Promise.all(statements.map(async (s) => {
+      const bytes = await renderCapitalStatementPdf(s);
+      return { s, bytes, key: `capital-statements/${args.fundId}/${args.periodEnd}/${s.commitmentId}.pdf`, hash: sha256(bytes) };
+    }));
+    for (const r of rendered) await args.store.put(r.key, r.bytes);
+    return withActor(pool, args.actor, async (c) => {
+      const issued = [];
+      for (const r of rendered) {
+        const id = (await c.query<{ id: string }>(
+          `INSERT INTO document (document_type, commitment_id, period_end, storage_key, sha256, issued_by)
+           VALUES ('capital_statement', $1, $2, $3, $4, $5) RETURNING id`,
+          [r.s.commitmentId, args.periodEnd, r.key, r.hash, args.actor])).rows[0]!.id;
+        issued.push({ documentId: id, commitmentId: r.s.commitmentId, storageKey: r.key, sha256: r.hash, closingCents: r.s.total.closingCents });
+      }
+      return issued;
+    });
   });
 }

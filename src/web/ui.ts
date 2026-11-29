@@ -45,7 +45,7 @@ export class UserError extends Error {
 
 export const STATUS_TONE: Record<string, string> = {
   draft: 'grey', pending: 'amber', pending_approval: 'amber', requested: 'amber', prepared: 'amber', closing: 'amber',
-  approved: 'green', posted: 'green', paid: 'green', active: 'green', open: 'green', locked: 'blue',
+  approved: 'green', posted: 'green', met: 'green', passed: 'green', overdue: 'red', missed: 'red', failed: 'red', due: 'amber', paid: 'green', active: 'green', open: 'green', locked: 'blue',
   rejected: 'red', cancelled: 'red',
 };
 export const badge = (s: string) => html`<span class="badge ${STATUS_TONE[s] ?? 'grey'}">${s.replace(/_/g, ' ')}</span>`;
@@ -58,7 +58,7 @@ export function layout(user: User | null, title: string, body: Html): Html {
 <body>
 <header>
   <a class="brand" href="/">Helios</a>
-  ${user ? html`<nav><a href="/">Work queue</a><a href="/funds">Funds</a><a href="/registry">Registry</a><a href="/investors">Investors</a></nav>
+  ${user ? html`<nav><a href="/">Work queue</a><a href="/funds">Funds</a><a href="/registry">Registry</a><a href="/investors">Investors</a><a href="/refusals">Refused actions</a></nav>
   <form method="post" action="/logout" class="who"><span>${user.name}</span><button class="link">Sign out</button></form>` : ''}
 </header>
 <div class="banner">Local test mode · test data only · not for real investor data</div>

@@ -1,5 +1,5 @@
 import type pg from 'pg';
-import { withActor } from '../db/actor.js';
+import { withActor, logRefusals } from '../db/actor.js';
 import { LedgerError } from './errors.js';
 
 async function statusOf(client: pg.PoolClient, periodId: string): Promise<string> {
@@ -12,19 +12,23 @@ export async function createPeriod(
   pool: pg.Pool,
   args: { actor: string; vehicleId: string; startDate: string; endDate: string },
 ): Promise<string> {
-  return withActor(pool, args.actor, async (c) =>
-    (await c.query<{ id: string }>(
-      'INSERT INTO period (vehicle_id, start_date, end_date) VALUES ($1, $2, $3) RETURNING id',
-      [args.vehicleId, args.startDate, args.endDate],
-    )).rows[0]!.id);
+  return logRefusals(pool, args.actor, 'createPeriod', async () => {
+    return withActor(pool, args.actor, async (c) =>
+      (await c.query<{ id: string }>(
+        'INSERT INTO period (vehicle_id, start_date, end_date) VALUES ($1, $2, $3) RETURNING id',
+        [args.vehicleId, args.startDate, args.endDate],
+      )).rows[0]!.id);
+  });
 }
 
 /** Moves an open period to 'closing': from now on only quarter-end journals may post into it. */
 export async function startClosing(pool: pg.Pool, args: { actor: string; periodId: string }): Promise<void> {
-  await withActor(pool, args.actor, async (c) => {
-    const st = await statusOf(c, args.periodId);
-    if (st !== 'open') throw new LedgerError('invalid_state', `Only an open period can start closing (it is ${st}).`);
-    await c.query("UPDATE period SET status = 'closing' WHERE id = $1", [args.periodId]);
+  return logRefusals(pool, args.actor, 'startClosing', async () => {
+    await withActor(pool, args.actor, async (c) => {
+      const st = await statusOf(c, args.periodId);
+      if (st !== 'open') throw new LedgerError('invalid_state', `Only an open period can start closing (it is ${st}).`);
+      await c.query("UPDATE period SET status = 'closing' WHERE id = $1", [args.periodId]);
+    });
   });
 }
 
@@ -36,7 +40,9 @@ export async function reopenPeriod(
   pool: pg.Pool,
   args: { actor: string; periodId: string; requestedBy: string; approvedBy: string; reason: string },
 ): Promise<void> {
-  await withActor(pool, args.actor, (c) => reopenPeriodIn(c, args));
+  return logRefusals(pool, args.actor, 'reopenPeriod', async () => {
+    await withActor(pool, args.actor, (c) => reopenPeriodIn(c, args));
+  });
 }
 
 /** Same as reopenPeriod, inside a transaction the caller already holds. */

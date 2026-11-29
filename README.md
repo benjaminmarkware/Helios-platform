@@ -8,7 +8,7 @@ The engine behind Helios's senior-led fund administration: a double-entry ledger
 
 ## Status
 
-Milestone 1: build steps 1–7 done — foundations, ledger service, registry under maker-checker, capital calls and distributions (with payments and notices), the quarter-end close (receipts, valuation, allocation, close checklist, lock, capital statements), and a plain admin interface that runs the whole scenario by hand. Every pull request runs the tests automatically; a green tick means every rule still holds and the acceptance figures still reconcile.
+**Milestone 1: all eight build steps done.** The acceptance scenario runs end to end: capital call, distribution and quarter-end to the cent; every control in step 4 refused with a clear reason and recorded; service levels measured by the system. Built: foundations, ledger service, registry under maker-checker, capital calls and distributions (with payments and notices), the quarter-end close (receipts, valuation, allocation, close checklist, lock, capital statements), and a plain admin interface. Every pull request runs the tests automatically; a green tick means every rule still holds and the acceptance figures still reconcile.
 
 ## Running locally (developers)
 
