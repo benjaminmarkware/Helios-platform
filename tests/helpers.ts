@@ -1,6 +1,7 @@
 import pg from 'pg';
 import { withActor } from '../src/db/actor.js';
-import { createStandardChart, type AccountRole } from '../src/ledger/chart.js';
+import type { AccountRole } from '../src/ledger/chart.js';
+import { approveChange, proposeChange, type Change } from '../src/registry/changes.js';
 
 export const TEST_DATABASE_URL =
   process.env.TEST_DATABASE_URL ?? 'postgres://postgres@localhost:5432/helios_test';
@@ -35,54 +36,64 @@ export interface TestFund {
  * Creates a test fund with three vehicles (LP, Trust A, Trust B), a standard chart of accounts and an open
  * quarter per vehicle, and the given commitments (approved and active). Everything is written as `preparer`.
  */
+/** Prepares a registry change as `preparer` and approves (applies) it as `approver`. */
+export async function viaRegistry<T = Record<string, unknown>>(
+  pool: pg.Pool, preparer: string, approver: string, change: Change,
+): Promise<T> {
+  const id = await proposeChange(pool, { actor: preparer, change });
+  return (await approveChange(pool, { actor: approver, changeId: id })) as T;
+}
+
+/** Cents as plain dollars text, e.g. 1200000000n -> "12000000.00". */
+export const dollars = (cents: bigint) => `${cents / 100n}.${(cents % 100n).toString().padStart(2, '0')}`;
+
 export async function createTestFund(
   pool: pg.Pool,
   commitments: Array<{ investor: string; amountCents: bigint }> = [],
 ): Promise<TestFund> {
   const preparer = await createUser(pool, 'preparer');
   const approver = await createUser(pool, 'approver');
+  const reg = <T>(change: Change) => viaRegistry<T>(pool, preparer, approver, change);
 
-  return withActor(pool, preparer, async (c) => {
-    const client = (await c.query<{ id: string }>(
-      "INSERT INTO client (name) VALUES ('Test GP') RETURNING id")).rows[0]!.id;
-    const fundId = (await c.query<{ id: string }>(
-      "INSERT INTO fund (client_id, name, is_test) VALUES ($1, 'Test Fund I', true) RETURNING id", [client],
-    )).rows[0]!.id;
-
-    const vehicles = {} as TestFund['vehicles'];
-    for (const [code, name, type] of [
-      ['LP', 'Test Fund I LP', 'limited_partnership'],
-      ['TA', 'Test Fund I Trust A', 'unit_trust'],
-      ['TB', 'Test Fund I Trust B', 'unit_trust'],
-    ] as const) {
-      const vid = (await c.query<{ id: string }>(
-        `INSERT INTO vehicle (fund_id, code, name, vehicle_type, accounting_basis)
-         VALUES ($1, $2, $3, $4, 'capital_account') RETURNING id`, [fundId, code, name, type],
-      )).rows[0]!.id;
-      const accounts = await createStandardChart(c, vid);
-      const periodId = (await c.query<{ id: string }>(
-        `INSERT INTO period (vehicle_id, start_date, end_date) VALUES ($1, '2026-10-01', '2026-12-31') RETURNING id`,
-        [vid],
-      )).rows[0]!.id;
-      vehicles[code] = { id: vid, periodId, accounts };
-    }
-
-    const commitmentIds: Record<string, string> = {};
-    for (const { investor, amountCents } of commitments) {
-      const inv = (await c.query<{ id: string }>(
-        'INSERT INTO investor (name) VALUES ($1) RETURNING id', [`Investor ${investor}`])).rows[0]!.id;
-      const ent = (await c.query<{ id: string }>(
-        `INSERT INTO investor_entity (investor_id, legal_name, kyc_status, banking_verified)
-         VALUES ($1, $2, 'approved', true) RETURNING id`, [inv, `Investor ${investor} Pty Ltd`])).rows[0]!.id;
-      commitmentIds[investor] = (await c.query<{ id: string }>(
-        `INSERT INTO commitment (fund_id, investor_entity_id, amount_cents, close_date, status, prepared_by, approved_by)
-         VALUES ($1, $2, $3, '2026-10-01', 'active', $4, $5) RETURNING id`,
-        [fundId, ent, amountCents.toString(), preparer, approver],
-      )).rows[0]!.id;
-    }
-
-    return { preparer, approver, fundId, vehicles, commitments: commitmentIds };
+  // Everything is set up through the registry, under maker-checker, exactly as in production.
+  const { clientId } = await reg<{ clientId: string }>({ kind: 'create_client', name: 'Test GP' });
+  const { fundId, vehicles: created } = await reg<{
+    fundId: string; vehicles: Record<string, { vehicleId: string; periodId: string }>;
+  }>({
+    kind: 'create_fund', clientId, name: 'Test Fund I', isTest: true,
+    firstPeriod: { startDate: '2026-10-01', endDate: '2026-12-31' },
+    vehicles: [
+      { code: 'LP', name: 'Test Fund I LP', vehicleType: 'limited_partnership', accountingBasis: 'capital_account' },
+      { code: 'TA', name: 'Test Fund I Trust A', vehicleType: 'unit_trust', accountingBasis: 'capital_account' },
+      { code: 'TB', name: 'Test Fund I Trust B', vehicleType: 'unit_trust', accountingBasis: 'capital_account' },
+    ],
   });
+
+  const vehicles = {} as TestFund['vehicles'];
+  for (const code of ['LP', 'TA', 'TB'] as const) {
+    const v = created[code]!;
+    const { rows } = await pool.query<{ role: AccountRole; id: string }>(
+      'SELECT role, id FROM account WHERE vehicle_id = $1', [v.vehicleId]);
+    vehicles[code] = {
+      id: v.vehicleId, periodId: v.periodId,
+      accounts: Object.fromEntries(rows.map((r) => [r.role, r.id])) as Record<AccountRole, string>,
+    };
+  }
+
+  const commitmentIds: Record<string, string> = {};
+  for (const { investor, amountCents } of commitments) {
+    const { entityIds } = await reg<{ entityIds: string[] }>({
+      kind: 'create_investor', name: `Investor ${investor}`,
+      entities: [{ legalName: `Investor ${investor} Pty Ltd`, kycStatus: 'approved' }],
+    });
+    const { commitmentId } = await reg<{ commitmentId: string }>({
+      kind: 'create_commitment', fundId, investorEntityId: entityIds[0]!, amount: dollars(amountCents),
+      closeDate: '2026-10-01',
+    });
+    commitmentIds[investor] = commitmentId;
+  }
+
+  return { preparer, approver, fundId, vehicles, commitments: commitmentIds };
 }
 
 export async function createPosition(pool: pg.Pool, actor: string, commitmentId: string, vehicleId: string) {

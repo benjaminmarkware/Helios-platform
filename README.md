@@ -8,7 +8,7 @@ The engine behind Helios's senior-led fund administration: a double-entry ledger
 
 ## Status
 
-Milestone 1: build steps 1 (foundations) and 2 (ledger service: posting, reversals, periods, derived balances, trial balance) done. Every pull request runs the tests automatically; a green tick means every rule still holds and the acceptance figures still reconcile.
+Milestone 1: build steps 1 (foundations), 2 (ledger service) and 3 (registry under maker-checker) done. Every pull request runs the tests automatically; a green tick means every rule still holds and the acceptance figures still reconcile.
 
 ## Running locally (developers)
 

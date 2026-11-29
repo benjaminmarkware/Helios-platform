@@ -36,6 +36,8 @@ Read `docs/SPEC.md` before starting any task. The acceptance scenario in `tests/
 ## Decided
 
 - **Language:** TypeScript throughout (decided by Ben, 28 Nov 2026).
+- **Recallable distributions:** the recallable part of a return of capital is booked to its own equity account, "Distributions – return of capital (recallable)" (role `distributions_roc_recallable`); undrawn adds it back from the ledger (confirmed by Ben, 29 Nov 2026).
+- **Registry maker-checker:** every create or change to clients, funds, vehicles, accounts, investors, investor entities and commitments goes through an approved change request (`src/registry/changes.ts`); the database refuses registry writes made any other way.
 - **Database:** PostgreSQL, hosted in Sydney (AWS ap-southeast-2 region or equivalent); data stays in Australia (decided by Ben, 28 Nov 2026). Managed provider to be chosen before first deployment; local development uses Postgres in Docker.
 
 ## Open decisions (see docs/SPEC.md)
