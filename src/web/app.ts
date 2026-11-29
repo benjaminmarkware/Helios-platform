@@ -3,14 +3,14 @@ import { deleteCookie, getSignedCookie, setSignedCookie } from 'hono/cookie';
 import { csrf } from 'hono/csrf';
 import { html } from 'hono/html';
 import { HTTPException } from 'hono/http-exception';
+import { isRefusal } from '../db/actor.js';
 import { ledgerRoutes } from './routes/ledger.js';
 import { fundRoutes } from './routes/funds.js';
 import { registryRoutes } from './routes/registry.js';
 import { au, auTime, aud, badge, layout, postButton, rejectForm, table, type AppDeps, type Env, type User } from './ui.js';
 
 const COOKIE = 'helios_user';
-const DOMAIN_ERRORS = new Set(['UserError', 'LedgerError', 'RegistryError', 'FundEventError', 'CloseError', 'StatementError',
-  'CallEngineError', 'DistributionEngineError', 'CloseEngineError']);
+
 
 /**
  * The admin interface. Plain server-rendered pages over the same domain functions the tests use, so every
@@ -74,6 +74,16 @@ export function createApp(deps: AppDeps, opts: { signIn: 'local-test-users' }): 
       <p class="muted">You cannot approve anything you prepared. Sign in as a different test user to approve these.</p>`));
   });
 
+  app.get('/refusals', async (c) => {
+    const { rows } = await deps.pool.query<{ occurred_at: Date; name: string; action: string | null; reason: string }>(
+      `SELECT r.occurred_at, u.name, r.action, r.reason FROM control_refusal r JOIN app_user u ON u.id = r.actor_id
+       ORDER BY r.occurred_at DESC LIMIT 200`);
+    return c.html(layout(c.get('user'), 'Refused actions', html`
+      <p class="muted">Every action a control refused: who tried, what, when and the reason they were shown. Nothing refused was saved; this record cannot be edited.</p>
+      ${table(['When', 'Who', 'Action', 'Reason'], rows.map((r) => html`<tr><td>${auTime(r.occurred_at)}</td><td>${r.name}</td><td>${r.action ?? ''}</td>
+        <td style="white-space:pre-line">${r.reason}</td></tr>`), 'No refused actions.')}`));
+  });
+
   app.route('/', registryRoutes);
   app.route('/', fundRoutes);
   app.route('/', ledgerRoutes);
@@ -81,9 +91,8 @@ export function createApp(deps: AppDeps, opts: { signIn: 'local-test-users' }): 
   app.onError((err, c) => {
     if (err instanceof HTTPException) return err.getResponse(); // e.g. 403 for a cross-site form post
     const user = c.get('user') ?? null;
-    const code = (err as { code?: string }).code ?? '';
-    // Domain errors and database rule refusals are written for the user; anything else is a bug.
-    const known = DOMAIN_ERRORS.has(err.name) || code === 'P0001' || code.startsWith('23');
+    // Control refusals are written for the user; anything else is a bug.
+    const known = isRefusal(err);
     if (!known) console.error(err);
     return c.html(layout(user, 'That did not go through', html`
       <div class="err">${known ? err.message : 'Something went wrong. Nothing was saved. The details are in the server log.'}</div>

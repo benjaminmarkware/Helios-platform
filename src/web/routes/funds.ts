@@ -14,6 +14,7 @@ import {
   type ComponentInput, type EventType, type Purpose,
 } from '../../events/fund-events.js';
 import { commitmentBalances } from '../../ledger/balances.js';
+import { formatDuration, serviceLevels } from '../../reporting/service-levels.js';
 import { au, auTime, aud, badge, dollarsField, layout, postButton, rejectForm, table, UserError, type Env } from '../ui.js';
 
 export const fundRoutes = new Hono<Env>();
@@ -57,6 +58,7 @@ fundRoutes.get('/funds/:id', async (c) => {
               WHERE cm.fund_id = $1 AND d.document_type = 'capital_statement' AND d.period_end = p.end_date) AS issued
      FROM period p JOIN vehicle v ON v.id = p.vehicle_id WHERE v.fund_id = $1 GROUP BY p.end_date ORDER BY p.end_date DESC`, [fundId])).rows;
 
+  const sl = await serviceLevels(pool, fundId);
   let totals = { commit: 0n, contributed: 0n, undrawn: 0n };
   const commitmentRows = commitments.map((cm) => {
     const b = bal.get(cm.id);
@@ -83,7 +85,14 @@ fundRoutes.get('/funds/:id', async (c) => {
       <td>${p.issued ? html`<a href="/funds/${fundId}/documents?type=capital_statement&period=${p.end_date}">${p.issued} issued</a>` : html`<span class="muted">not issued</span>`}</td>
       <td>${!p.issued && p.locked === p.vehicles ? postButton(`/funds/${fundId}/statements?period=${p.end_date}`, 'Issue capital statements', { tone: 'primary', confirm: 'Issue statements? Issued documents cannot be changed.' })
         : p.issued ? '' : html`<span class="muted">Close and lock every vehicle first</span>`}</td></tr>`))}
-    <p><a href="/funds/${fundId}/documents">All issued documents</a></p>`));
+    <p><a href="/funds/${fundId}/documents">All issued documents</a></p>
+    <h2>Service levels (measured by the system)</h2>
+    ${table(['Call / distribution', 'Approved', 'Notices issued', 'Approval to notices'], sl.events.map((e) => html`<tr><td><a href="/events/${e.eventId}">${e.description || label(e.eventType)}</a></td>
+      <td>${auTime(e.approvedAt)}</td><td>${auTime(e.noticesIssuedAt) || html`<span class="muted">not yet</span>`}</td><td>${formatDuration(e.approvalToNoticesSeconds)}</td></tr>`), 'No posted calls or distributions yet.')}
+    ${table(['Period end', 'Every vehicle locked', 'Statements issued', 'Period end to locked', 'Period end to statements'], sl.periods.map((p) => html`<tr><td>${au(p.periodEnd)}</td>
+      <td>${auTime(p.allLockedAt) || html`<span class="muted">not yet</span>`}</td><td>${auTime(p.statementsIssuedAt) || html`<span class="muted">not yet</span>`}</td>
+      <td>${formatDuration(p.periodEndToLockedSeconds)}</td><td>${formatDuration(p.periodEndToStatementsSeconds)}</td></tr>`))}
+    <p>Restatements (closed periods reopened): <strong>${sl.restatements}</strong> <span class="muted">· target 0</span></p>`));
 });
 
 fundRoutes.post('/funds/:id/statements', async (c) => {

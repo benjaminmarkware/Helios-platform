@@ -161,7 +161,7 @@ See `tests/acceptance/m1-scenario.yaml` for the machine-readable version (amount
 5. Distribution engine: allocation by vehicle capital, recallable, payment journals.
 6. Quarter-end: call receipts, P&L/valuation entry, allocation by capital at period end, statements, close checklist and lock.
 7. Admin interface: minimum screens to run the scenario by hand (server-rendered; local test sign-in only until real sign-in is built before hosting).
-8. Run the acceptance test end to end, incl. Step 4; record service levels.
+8. Run the acceptance test end to end, incl. Step 4; record service levels. (Milestone 1 complete: refused actions recorded in `control_refusal`; service levels on each fund page.)
 
 After Milestone 1: Xero sync vs own GL, fee and waterfall engines, unit register, transfers and equalisation, Luna migration, portal.
 

@@ -58,7 +58,7 @@ export function layout(user: User | null, title: string, body: Html): Html {
 <body>
 <header>
   <a class="brand" href="/">Helios</a>
-  ${user ? html`<nav><a href="/">Work queue</a><a href="/funds">Funds</a><a href="/registry">Registry</a><a href="/investors">Investors</a></nav>
+  ${user ? html`<nav><a href="/">Work queue</a><a href="/funds">Funds</a><a href="/registry">Registry</a><a href="/investors">Investors</a><a href="/refusals">Refused actions</a></nav>
   <form method="post" action="/logout" class="who"><span>${user.name}</span><button class="link">Sign out</button></form>` : ''}
 </header>
 <div class="banner">Local test mode · test data only · not for real investor data</div>

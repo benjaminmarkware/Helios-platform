@@ -1,5 +1,5 @@
 import type pg from 'pg';
-import { withActor } from '../db/actor.js';
+import { withActor, logRefusals } from '../db/actor.js';
 import type { Cents } from '../money.js';
 import { formatAud } from '../money.js';
 
@@ -57,25 +57,27 @@ function validateDraft(d: DraftInput): void {
 
 /** Creates a draft fund event with its vehicle components. The actor is the preparer. */
 export async function createDraft(pool: pg.Pool, d: DraftInput): Promise<string> {
-  validateDraft(d);
-  return withActor(pool, d.actor, async (c) => {
-    const eventId = (await c.query<{ id: string }>(
-      `INSERT INTO fund_event (fund_id, event_type, event_date, due_date, description, prepared_by)
-       VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
-      [d.fundId, d.eventType, d.eventDate, d.dueDate ?? null, d.description ?? null, d.actor],
-    )).rows[0]!.id;
-    for (const comp of d.components) {
-      const compId = (await c.query<{ id: string }>(
-        'INSERT INTO event_component (fund_event_id, vehicle_id) VALUES ($1, $2) RETURNING id', [eventId, comp.vehicleId],
+  return logRefusals(pool, d.actor, 'createDraft', async () => {
+    validateDraft(d);
+    return withActor(pool, d.actor, async (c) => {
+      const eventId = (await c.query<{ id: string }>(
+        `INSERT INTO fund_event (fund_id, event_type, event_date, due_date, description, prepared_by)
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+        [d.fundId, d.eventType, d.eventDate, d.dueDate ?? null, d.description ?? null, d.actor],
       )).rows[0]!.id;
-      for (const a of comp.amounts) {
-        await c.query(
-          `INSERT INTO event_component_amount (component_id, purpose, amount_cents, recallable_cents)
-           VALUES ($1, $2, $3, $4)`,
-          [compId, a.purpose, a.amountCents.toString(), (a.recallableCents ?? 0n).toString()]);
+      for (const comp of d.components) {
+        const compId = (await c.query<{ id: string }>(
+          'INSERT INTO event_component (fund_event_id, vehicle_id) VALUES ($1, $2) RETURNING id', [eventId, comp.vehicleId],
+        )).rows[0]!.id;
+        for (const a of comp.amounts) {
+          await c.query(
+            `INSERT INTO event_component_amount (component_id, purpose, amount_cents, recallable_cents)
+             VALUES ($1, $2, $3, $4)`,
+            [compId, a.purpose, a.amountCents.toString(), (a.recallableCents ?? 0n).toString()]);
+        }
       }
-    }
-    return eventId;
+      return eventId;
+    });
   });
 }
 
@@ -91,39 +93,47 @@ const requireStatus = (actual: string, expected: string, action: string) => {
 };
 
 export async function submitForApproval(pool: pg.Pool, args: { actor: string; eventId: string }): Promise<void> {
-  await withActor(pool, args.actor, async (c) => {
-    const e = await lockEvent(c, args.eventId);
-    requireStatus(e.status, 'draft', 'submitted');
-    await c.query("UPDATE fund_event SET status = 'pending_approval' WHERE id = $1", [e.id]);
+  return logRefusals(pool, args.actor, 'submitForApproval', async () => {
+    await withActor(pool, args.actor, async (c) => {
+      const e = await lockEvent(c, args.eventId);
+      requireStatus(e.status, 'draft', 'submitted');
+      await c.query("UPDATE fund_event SET status = 'pending_approval' WHERE id = $1", [e.id]);
+    });
   });
 }
 
 export async function approve(pool: pg.Pool, args: { actor: string; eventId: string }): Promise<void> {
-  await withActor(pool, args.actor, async (c) => {
-    const e = await lockEvent(c, args.eventId);
-    requireStatus(e.status, 'pending_approval', 'approved');
-    if (e.prepared_by === args.actor) {
-      throw new FundEventError('maker_checker', 'You prepared this fund event, so someone else must approve it.');
-    }
-    await c.query(
-      "UPDATE fund_event SET status = 'approved', approved_by = $2, approved_at = now() WHERE id = $1", [e.id, args.actor]);
+  return logRefusals(pool, args.actor, 'approve', async () => {
+    await withActor(pool, args.actor, async (c) => {
+      const e = await lockEvent(c, args.eventId);
+      requireStatus(e.status, 'pending_approval', 'approved');
+      if (e.prepared_by === args.actor) {
+        throw new FundEventError('maker_checker', 'You prepared this fund event, so someone else must approve it.');
+      }
+      await c.query(
+        "UPDATE fund_event SET status = 'approved', approved_by = $2, approved_at = now() WHERE id = $1", [e.id, args.actor]);
+    });
   });
 }
 
 export async function sendBack(pool: pg.Pool, args: { actor: string; eventId: string }): Promise<void> {
-  await withActor(pool, args.actor, async (c) => {
-    const e = await lockEvent(c, args.eventId);
-    requireStatus(e.status, 'pending_approval', 'sent back');
-    await c.query("UPDATE fund_event SET status = 'draft' WHERE id = $1", [e.id]);
+  return logRefusals(pool, args.actor, 'sendBack', async () => {
+    await withActor(pool, args.actor, async (c) => {
+      const e = await lockEvent(c, args.eventId);
+      requireStatus(e.status, 'pending_approval', 'sent back');
+      await c.query("UPDATE fund_event SET status = 'draft' WHERE id = $1", [e.id]);
+    });
   });
 }
 
 export async function cancel(pool: pg.Pool, args: { actor: string; eventId: string }): Promise<void> {
-  await withActor(pool, args.actor, async (c) => {
-    const e = await lockEvent(c, args.eventId);
-    if (!['draft', 'pending_approval'].includes(e.status)) {
-      throw new FundEventError('invalid_state', `A ${e.status} fund event cannot be cancelled.`);
-    }
-    await c.query("UPDATE fund_event SET status = 'cancelled' WHERE id = $1", [e.id]);
+  return logRefusals(pool, args.actor, 'cancel', async () => {
+    await withActor(pool, args.actor, async (c) => {
+      const e = await lockEvent(c, args.eventId);
+      if (!['draft', 'pending_approval'].includes(e.status)) {
+        throw new FundEventError('invalid_state', `A ${e.status} fund event cannot be cancelled.`);
+      }
+      await c.query("UPDATE fund_event SET status = 'cancelled' WHERE id = $1", [e.id]);
+    });
   });
 }

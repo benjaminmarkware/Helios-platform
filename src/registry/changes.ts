@@ -1,5 +1,5 @@
 import type pg from 'pg';
-import { withActor } from '../db/actor.js';
+import { withActor, logRefusals } from '../db/actor.js';
 import { createStandardChart } from '../ledger/chart.js';
 import { formatAud, parseDollars } from '../money.js';
 
@@ -103,21 +103,25 @@ export function describeChange(change: Change): string {
 }
 
 export async function proposeChange(pool: pg.Pool, args: { actor: string; change: Change }): Promise<string> {
-  const summary = describeChange(args.change);
-  return withActor(pool, args.actor, async (c) =>
-    (await c.query<{ id: string }>(
-      'INSERT INTO change_request (kind, payload, summary, prepared_by) VALUES ($1, $2, $3, $4) RETURNING id',
-      [args.change.kind, JSON.stringify(args.change), summary, args.actor],
-    )).rows[0]!.id);
+  return logRefusals(pool, args.actor, 'proposeChange', async () => {
+    const summary = describeChange(args.change);
+    return withActor(pool, args.actor, async (c) =>
+      (await c.query<{ id: string }>(
+        'INSERT INTO change_request (kind, payload, summary, prepared_by) VALUES ($1, $2, $3, $4) RETURNING id',
+        [args.change.kind, JSON.stringify(args.change), summary, args.actor],
+      )).rows[0]!.id);
+  });
 }
 
 export async function rejectChange(pool: pg.Pool, args: { actor: string; changeId: string; reason: string }): Promise<void> {
-  if (!args.reason.trim()) throw new RegistryError('invalid', 'A rejection needs a reason.');
-  await withActor(pool, args.actor, async (c) => {
-    const cr = await loadPending(c, args.changeId, args.actor);
-    await c.query(
-      "UPDATE change_request SET status = 'rejected', decided_by = $2, decided_at = now(), rejection_reason = $3 WHERE id = $1",
-      [cr.id, args.actor, args.reason]);
+  return logRefusals(pool, args.actor, 'rejectChange', async () => {
+    if (!args.reason.trim()) throw new RegistryError('invalid', 'A rejection needs a reason.');
+    await withActor(pool, args.actor, async (c) => {
+      const cr = await loadPending(c, args.changeId, args.actor);
+      await c.query(
+        "UPDATE change_request SET status = 'rejected', decided_by = $2, decided_at = now(), rejection_reason = $3 WHERE id = $1",
+        [cr.id, args.actor, args.reason]);
+    });
   });
 }
 
@@ -129,16 +133,18 @@ export async function approveChange(
   pool: pg.Pool,
   args: { actor: string; changeId: string },
 ): Promise<Record<string, unknown>> {
-  return withActor(pool, args.actor, async (c) => {
-    const cr = await loadPending(c, args.changeId, args.actor);
-    await c.query(
-      "UPDATE change_request SET status = 'approved', decided_by = $2, decided_at = now() WHERE id = $1",
-      [cr.id, args.actor]);
-    await c.query("SELECT set_config('helios.change_request', $1, true)", [cr.id]);
-    const result = await apply(c, cr.payload, cr.prepared_by, args.actor);
-    await c.query("SELECT set_config('helios.change_request', '', true)");
-    await c.query('UPDATE change_request SET applied_at = now(), result = $2 WHERE id = $1', [cr.id, JSON.stringify(result)]);
-    return result;
+  return logRefusals(pool, args.actor, 'approveChange', async () => {
+    return withActor(pool, args.actor, async (c) => {
+      const cr = await loadPending(c, args.changeId, args.actor);
+      await c.query(
+        "UPDATE change_request SET status = 'approved', decided_by = $2, decided_at = now() WHERE id = $1",
+        [cr.id, args.actor]);
+      await c.query("SELECT set_config('helios.change_request', $1, true)", [cr.id]);
+      const result = await apply(c, cr.payload, cr.prepared_by, args.actor);
+      await c.query("SELECT set_config('helios.change_request', '', true)");
+      await c.query('UPDATE change_request SET applied_at = now(), result = $2 WHERE id = $1', [cr.id, JSON.stringify(result)]);
+      return result;
+    });
   });
 }
 

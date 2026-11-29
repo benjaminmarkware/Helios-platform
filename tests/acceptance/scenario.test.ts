@@ -18,7 +18,9 @@ import { createTestFund, makePool, viaRegistry, type TestFund } from '../helpers
 import { approveDistributionPayment, requestDistributionPayment } from '../../src/engines/post-distribution.js';
 import { approveReceipts, callLinesOutstanding, recordReceipts } from '../../src/engines/receipts.js';
 import { postJournals } from '../../src/ledger/post.js';
-import { startClosing } from '../../src/ledger/periods.js';
+import { createPeriod, startClosing } from '../../src/ledger/periods.js';
+import { withActor } from '../../src/db/actor.js';
+import { serviceLevels } from '../../src/reporting/service-levels.js';
 import { approveClose, prepareClose } from '../../src/close/quarter-end.js';
 import { buildCapitalStatements, issueCapitalStatements } from '../../src/documents/capital-statement.js';
 import type { AccountRole } from '../../src/ledger/chart.js';
@@ -308,5 +310,111 @@ describe('Milestone 1 end to end', () => {
     });
     expect(issued).toHaveLength(5);
   });
-  it.todo('Build step 8: every control in step 4 is refused with a clear reason and an audit entry');
+  it('step 4: every control refuses, with a clear reason, and every refusal is recorded (who, what, when, why)', async () => {
+    const cases = (scenario.steps.find((x) => x.id === 'step4_break_every_control') as unknown as { cases: string[] }).cases;
+    const tested: string[] = [];
+    const store = fileStore(await mkdtemp(path.join(tmpdir(), 'helios-m1-step4-')));
+    const reg = (change: Change) => viaRegistry(pool, f.preparer, f.approver, change);
+    const lp = f.vehicles.LP;
+
+    /** The action must be refused with a reason matching `reason`, and a refusal record must name the actor and the action. */
+    async function refused(name: string, actor: string, action: string | null, attempt: () => Promise<unknown>, reason: RegExp) {
+      const before = (await pool.query<{ n: string }>('SELECT max(id)::text AS n FROM control_refusal')).rows[0]!.n ?? '0';
+      await expect(attempt(), name).rejects.toThrow(reason);
+      const rec = (await pool.query<{ actor_id: string; action: string | null; reason: string }>(
+        'SELECT actor_id, action, reason FROM control_refusal WHERE id > $1 ORDER BY id', [before])).rows;
+      expect(rec, `${name}: exactly one refusal record`).toHaveLength(1);
+      expect(rec[0]!.actor_id, name).toBe(actor);
+      expect(rec[0]!.action, name).toBe(action);
+      expect(rec[0]!.reason, name).toMatch(reason);
+      tested.push(name);
+    }
+
+    // A new quarter for every vehicle, so the controls below are tested against an open period too.
+    for (const v of ['LP', 'TA', 'TB'] as const) {
+      await createPeriod(pool, { actor: f.preparer, vehicleId: f.vehicles[v].id, startDate: '2027-01-01', endDate: '2027-03-31' });
+    }
+
+    // 1. The preparer cannot approve their own fund event.
+    const call2 = await createDraft(pool, {
+      actor: f.preparer, fundId: f.fundId, eventType: 'capital_call', eventDate: '2027-01-15', description: 'Over-call attempt',
+      components: [{ vehicleId: lp.id, amounts: [{ purpose: 'investment', amountCents: 100_000_000_00n }] }],
+    });
+    await submitForApproval(pool, { actor: f.preparer, eventId: call2 });
+    await refused('self_approval_of_fund_event', f.preparer, 'approve', () => approve(pool, { actor: f.preparer, eventId: call2 }), /someone else must approve/);
+
+    // 2. A journal that does not balance never posts.
+    await refused('unbalanced_journal', f.preparer, 'postJournals', () => postJournals(pool, {
+      actor: f.preparer, preparedBy: f.preparer, approvedBy: f.approver,
+      journals: [{ vehicleId: lp.id, date: '2027-01-20', description: 'Unbalanced', sourceType: 'manual',
+        lines: [{ accountId: lp.accounts.investments_cost, amountCents: 100_00n }, { accountId: lp.accounts.cash, amountCents: -99_99n }] }],
+    }), /does not balance: debits exceed credits by \$0\.01/);
+
+    // 3. A call beyond what investors have left to give is refused, even when properly approved.
+    await approve(pool, { actor: f.approver, eventId: call2 });
+    await refused('call_beyond_commitment', f.approver, 'postCapitalCall', () => postCapitalCall(pool, { actor: f.approver, eventId: call2 }),
+      /Investor A Pty Ltd would be called \$4,325,000\.00 beyond its commitment of \$12,000,000\.00/);
+
+    // 4. Posted journals cannot be edited or deleted, by anyone.
+    const posted = (await pool.query<{ id: string }>(`SELECT id FROM journal WHERE vehicle_id = $1 AND source_type = 'manual' LIMIT 1`, [lp.id])).rows[0]!.id;
+    await refused('edit_posted_journal', f.approver, 'editJournal', () => withActor(pool, f.approver, (cl) => cl.query("UPDATE journal SET description = 'Edited' WHERE id = $1", [posted]), 'editJournal'),
+      /append-only|cannot be changed|refused/i);
+    tested.pop();
+    await refused('edit_posted_journal', f.approver, 'deleteJournalLine', () => withActor(pool, f.approver, (cl) => cl.query('DELETE FROM journal_line WHERE journal_id = $1', [posted]), 'deleteJournalLine'),
+      /append-only|cannot be changed|refused/i);
+
+    // 5. Nothing posts into a locked period.
+    await refused('post_into_locked_period', f.preparer, 'postJournals', () => postJournals(pool, {
+      actor: f.preparer, preparedBy: f.preparer, approvedBy: f.approver,
+      journals: [{ vehicleId: lp.id, date: '2026-12-15', description: 'Late entry', sourceType: 'manual',
+        lines: [{ accountId: lp.accounts.cash, amountCents: 1_00n }, { accountId: lp.accounts.interest_income, amountCents: -1_00n }] }],
+    }), /period covering 2026-12-15 is locked/);
+
+    // 6. A close whose bank tie-out fails posts nothing and does not lock, so statements cannot be issued.
+    await postJournals(pool, { actor: f.preparer, preparedBy: f.preparer, approvedBy: f.approver,
+      journals: [{ vehicleId: lp.id, date: '2027-02-01', description: 'Interest', sourceType: 'manual',
+        lines: [{ accountId: lp.accounts.cash, amountCents: 10_000_00n }, { accountId: lp.accounts.interest_income, amountCents: -10_000_00n }] }] });
+    const q2Period = (await pool.query<{ id: string }>(`SELECT id FROM period WHERE vehicle_id = $1 AND start_date = '2027-01-01'`, [lp.id])).rows[0]!.id;
+    await startClosing(pool, { actor: f.preparer, periodId: q2Period });
+    const badClose = await prepareClose(pool, { actor: f.preparer, periodId: q2Period, bankStatementBalanceCents: 0n, investmentsFairValueCents: 5_300_000_00n });
+    const journalsBefore = (await pool.query('SELECT count(*) AS n FROM journal')).rows[0].n;
+    await refused('issue_statement_with_failed_tie_out', f.approver, 'approveClose', () => approveClose(pool, { actor: f.approver, closeId: badClose }),
+      /Bank ties to statement: Ledger cash \$130,000\.00; bank statement \$0\.00/);
+    expect((await pool.query('SELECT count(*) AS n FROM journal')).rows[0].n).toBe(journalsBefore);
+    tested.pop();
+    await refused('issue_statement_with_failed_tie_out', f.approver, 'issueCapitalStatements', () => issueCapitalStatements(pool, { actor: f.approver, fundId: f.fundId, periodEnd: '2027-03-31', store }), /closed and locked; not yet: LP, TA, TB/);
+
+    // 7. Money is never paid to bank details that have not been verified (changing them clears verification).
+    const dist2 = await createDraft(pool, {
+      actor: f.preparer, fundId: f.fundId, eventType: 'distribution', eventDate: '2027-02-15', description: 'Distribution 2',
+      components: [{ vehicleId: f.vehicles.TA.id, amounts: [{ purpose: 'return_of_capital', amountCents: 100_000_00n }] }],
+    });
+    await submitForApproval(pool, { actor: f.preparer, eventId: dist2 });
+    await approve(pool, { actor: f.approver, eventId: dist2 });
+    await postDistribution(pool, { actor: f.approver, eventId: dist2 });
+    const entA = (await pool.query('SELECT investor_entity_id FROM commitment WHERE id = $1', [f.commitments.A])).rows[0].investor_entity_id;
+    await reg({ kind: 'update_investor_entity', investorEntityId: entA, bank: { accountName: 'Investor A Pty Ltd', bsb: '062-000', accountNumber: '99999999' } });
+    const pay2 = await requestDistributionPayment(pool, { actor: f.preparer, eventId: dist2, paymentDate: '2027-02-20' });
+    await refused('payment_to_unverified_bank_details', f.approver, 'approveDistributionPayment', () => approveDistributionPayment(pool, { actor: f.approver, paymentId: pay2 }), /bank details are not verified for Investor A Pty Ltd/);
+
+    expect([...new Set(tested)].sort()).toEqual([...cases].sort());
+
+    // Refusal records are themselves append-only.
+    await expect(withActor(pool, f.approver, (cl) => cl.query('DELETE FROM control_refusal'))).rejects.toThrow();
+  });
+
+  it('service levels are measured by the system from its own records', async () => {
+    const sl = await serviceLevels(pool, f.fundId);
+    const call = sl.events.find((e) => e.eventId === callEventId)!;
+    const dist = sl.events.find((e) => e.eventId === distributionEventId)!;
+    for (const e of [call, dist]) {
+      expect(e.noticesIssuedAt).not.toBeNull();
+      expect(e.approvalToNoticesSeconds).toBeGreaterThanOrEqual(0);
+    }
+    const q = sl.periods.find((p) => p.periodEnd === '2026-12-31')!;
+    expect(q.allLockedAt).not.toBeNull();
+    expect(q.statementsIssuedAt).not.toBeNull();
+    expect(q.statementsIssuedAt!.getTime()).toBeGreaterThanOrEqual(q.allLockedAt!.getTime());
+    expect(sl.restatements).toBe(0);
+  });
 });

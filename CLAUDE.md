@@ -48,6 +48,8 @@ Read `docs/SPEC.md` before starting any task. The acceptance scenario in `tests/
 - **Admin interface (Milestone 1):** plain server-rendered pages (Hono) over the same domain functions the tests use; no business logic in the web layer (decided by Ben, 29 Nov 2026).
 - **Sign-in (Milestone 1):** local test users only, no passwords; the server refuses production, listens on 127.0.0.1 and only connects to a local database. Real sign-in must be built before anything is hosted (decided by Ben, 29 Nov 2026).
 - **Manual journals, reversals and reopening wait for a second person:** prepared as a ledger request, approved later by someone else, carried out in the same transaction as the approval (`src/ledger/requests.ts`).
+- **Refused actions are recorded:** every refusal by a control is written to `control_refusal` (who, which action, when, the reason shown) after the rollback, so it survives. Domain entry points run inside `withActor` or `logRefusals` (`src/db/actor.ts`); new ones must too.
+- **Service levels are measured from the system's own records** (`src/reporting/service-levels.ts`): approval → notices issued; period end (midnight Sydney after the last day) → every vehicle locked → statements issued; restatements = closed and locked periods later reopened (target 0).
 - **Database:** PostgreSQL, hosted in Sydney (AWS ap-southeast-2 region or equivalent); data stays in Australia (decided by Ben, 28 Nov 2026). Managed provider to be chosen before first deployment; local development uses Postgres in Docker.
 
 ## Open decisions (see docs/SPEC.md)
