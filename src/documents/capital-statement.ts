@@ -39,35 +39,22 @@ export interface CapitalStatementData {
   undrawnCents: Cents;
   vehicles: CapitalAccountMovement[];
   total: Omit<CapitalAccountMovement, 'vehicleName'>;
+  /** 1 July starting the financial year that contains the period end (decided by Ben, 29 Nov 2026). */
+  yearStart: string;
+  yearToDate: { vehicles: CapitalAccountMovement[]; total: Omit<CapitalAccountMovement, 'vehicleName'> };
 }
 
-const FIELDS = [
-  'openingCents', 'contributionsCents', 'returnOfCapitalCents', 'incomeDistributionsCents', 'allocatedIncomeCents',
-  'allocatedExpensesCents', 'allocatedRealisedCents', 'allocatedUnrealisedCents', 'closingCents',
-  'lifeToDateContributionsCents', 'lifeToDateDistributionsCents',
-] as const;
+/** Australian financial year: 1 July to 30 June. */
+export function financialYearStart(periodEnd: string): string {
+  const [y, m] = periodEnd.split('-').map(Number) as [number, number];
+  return `${m >= 7 ? y : y - 1}-07-01`;
+}
 
-/**
- * Builds every investor's capital statement for a fund's period end, straight from posted journals.
- * Refused unless every vehicle's period ending on that date is locked (i.e. closed with all checks passed).
- * Each vehicle's movement is checked to roll forward exactly: opening + movements = closing.
- */
-export async function buildCapitalStatements(
-  db: pg.Pool | pg.PoolClient,
-  args: { fundId: string; periodEnd: string },
-): Promise<CapitalStatementData[]> {
-  const periods = (await db.query<{ code: string; status: string; start_date: string }>(
-    `SELECT v.code, p.status, to_char(p.start_date, 'YYYY-MM-DD') AS start_date
-     FROM vehicle v LEFT JOIN period p ON p.vehicle_id = v.id AND p.end_date = $2
-     WHERE v.fund_id = $1 ORDER BY v.code`, [args.fundId, args.periodEnd])).rows;
-  const notLocked = periods.filter((p) => p.status !== 'locked').map((p) => p.code);
-  if (notLocked.length) {
-    throw new StatementError(`Statements need every vehicle's period ending ${auDate(args.periodEnd)} closed and locked; not yet: ${notLocked.join(', ')}.`);
-  }
-  const start = periods[0]!.start_date;
+const zero = () => Object.fromEntries(FIELDS.map((f) => [f, 0n])) as CapitalStatementData['total'];
 
-  const fund = (await db.query<{ name: string }>('SELECT name FROM fund WHERE id = $1', [args.fundId])).rows[0]!;
-  const rows = (await db.query<Record<string, string>>(
+/** Capital account movement per commitment × vehicle, from `from` to `to` inclusive. Profit and money in are positive. */
+async function movementRows(db: pg.Pool | pg.PoolClient, fundId: string, from: string, to: string) {
+  return (await db.query<Record<string, string>>(
     `WITH lines AS (
        SELECT p.commitment_id, p.vehicle_id, a.role, a.account_type, l.amount_cents, j.journal_date
        FROM position p
@@ -97,41 +84,80 @@ export async function buildCapitalStatements(
      LEFT JOIN lines ON lines.commitment_id = c.id AND lines.vehicle_id = p.vehicle_id
      WHERE c.fund_id = $1
      GROUP BY c.id, ie.legal_name, v.name, v.code
-     ORDER BY ie.legal_name, c.id, v.code`, [args.fundId, start, args.periodEnd])).rows;
+     ORDER BY ie.legal_name, c.id, v.code`, [fundId, from, to])).rows;
+}
+
+function toMovement(r: Record<string, string>, label: string): CapitalAccountMovement {
+  const m: CapitalAccountMovement = {
+    vehicleName: r.vehicle_name!,
+    openingCents: BigInt(r.opening!),
+    contributionsCents: BigInt(r.contributions!),
+    returnOfCapitalCents: BigInt(r.roc!),
+    incomeDistributionsCents: BigInt(r.income_dist!),
+    allocatedIncomeCents: BigInt(r.alloc_income!),
+    allocatedExpensesCents: BigInt(r.alloc_expenses!),
+    allocatedRealisedCents: BigInt(r.alloc_realised!),
+    allocatedUnrealisedCents: BigInt(r.alloc_unrealised!),
+    closingCents: BigInt(r.closing!),
+    lifeToDateContributionsCents: BigInt(r.ltd_contributions!),
+    lifeToDateDistributionsCents: BigInt(r.ltd_distributions!),
+  };
+  const rolled = m.openingCents + m.contributionsCents - m.returnOfCapitalCents - m.incomeDistributionsCents +
+    m.allocatedIncomeCents + m.allocatedExpensesCents + m.allocatedRealisedCents + m.allocatedUnrealisedCents;
+  if (rolled !== m.closingCents) {
+    throw new StatementError(`${r.legal_name} / ${r.code} (${label}): capital account does not roll forward (${formatAud(rolled)} vs ${formatAud(m.closingCents)}).`);
+  }
+  return m;
+}
+
+const FIELDS = [
+  'openingCents', 'contributionsCents', 'returnOfCapitalCents', 'incomeDistributionsCents', 'allocatedIncomeCents',
+  'allocatedExpensesCents', 'allocatedRealisedCents', 'allocatedUnrealisedCents', 'closingCents',
+  'lifeToDateContributionsCents', 'lifeToDateDistributionsCents',
+] as const;
+
+/**
+ * Builds every investor's capital statement for a fund's period end, straight from posted journals.
+ * Refused unless every vehicle's period ending on that date is locked (i.e. closed with all checks passed).
+ * Each vehicle's movement is checked to roll forward exactly: opening + movements = closing.
+ */
+export async function buildCapitalStatements(
+  db: pg.Pool | pg.PoolClient,
+  args: { fundId: string; periodEnd: string },
+): Promise<CapitalStatementData[]> {
+  const periods = (await db.query<{ code: string; status: string; start_date: string }>(
+    `SELECT v.code, p.status, to_char(p.start_date, 'YYYY-MM-DD') AS start_date
+     FROM vehicle v LEFT JOIN period p ON p.vehicle_id = v.id AND p.end_date = $2
+     WHERE v.fund_id = $1 ORDER BY v.code`, [args.fundId, args.periodEnd])).rows;
+  const notLocked = periods.filter((p) => p.status !== 'locked').map((p) => p.code);
+  if (notLocked.length) {
+    throw new StatementError(`Statements need every vehicle's period ending ${auDate(args.periodEnd)} closed and locked; not yet: ${notLocked.join(', ')}.`);
+  }
+  const start = periods[0]!.start_date;
+
+  const fund = (await db.query<{ name: string }>('SELECT name FROM fund WHERE id = $1', [args.fundId])).rows[0]!;
+  const yearStart = financialYearStart(args.periodEnd);
+  const rows = await movementRows(db, args.fundId, start, args.periodEnd);
+  const ytdByKey = new Map((await movementRows(db, args.fundId, yearStart, args.periodEnd))
+    .map((r) => [`${r.commitment_id}|${r.code}`, toMovement(r, 'Year to date')]));
 
   const out = new Map<string, CapitalStatementData & { contributedAll: Cents; recallableAll: Cents }>();
   for (const r of rows) {
-    const m: CapitalAccountMovement = {
-      vehicleName: r.vehicle_name!,
-      openingCents: BigInt(r.opening!),
-      contributionsCents: BigInt(r.contributions!),
-      returnOfCapitalCents: BigInt(r.roc!),
-      incomeDistributionsCents: BigInt(r.income_dist!),
-      allocatedIncomeCents: BigInt(r.alloc_income!),
-      allocatedExpensesCents: BigInt(r.alloc_expenses!),
-      allocatedRealisedCents: BigInt(r.alloc_realised!),
-      allocatedUnrealisedCents: BigInt(r.alloc_unrealised!),
-      closingCents: BigInt(r.closing!),
-      lifeToDateContributionsCents: BigInt(r.ltd_contributions!),
-      lifeToDateDistributionsCents: BigInt(r.ltd_distributions!),
-    };
-    const rolled = m.openingCents + m.contributionsCents - m.returnOfCapitalCents - m.incomeDistributionsCents +
-      m.allocatedIncomeCents + m.allocatedExpensesCents + m.allocatedRealisedCents + m.allocatedUnrealisedCents;
-    if (rolled !== m.closingCents) {
-      throw new StatementError(`${r.legal_name} / ${r.code}: capital account does not roll forward (${formatAud(rolled)} vs ${formatAud(m.closingCents)}).`);
-    }
+    const m = toMovement(r, 'Quarter');
+    const ytd = ytdByKey.get(`${r.commitment_id}|${r.code}`)!;
     let s = out.get(r.commitment_id!);
     if (!s) {
       s = {
         commitmentId: r.commitment_id!, investorLegalName: r.legal_name!, fundName: fund.name, periodStart: start,
         periodEnd: args.periodEnd, commitmentCents: BigInt(r.commitment_cents!), undrawnCents: 0n, vehicles: [],
-        total: Object.fromEntries(FIELDS.map((f) => [f, 0n])) as CapitalStatementData['total'],
+        total: zero(), yearStart, yearToDate: { vehicles: [], total: zero() },
         contributedAll: 0n, recallableAll: 0n,
       };
       out.set(r.commitment_id!, s);
     }
     s.vehicles.push(m);
-    for (const f of FIELDS) s.total[f] += m[f];
+    s.yearToDate.vehicles.push(ytd);
+    for (const f of FIELDS) { s.total[f] += m[f]; s.yearToDate.total[f] += ytd[f]; }
     s.contributedAll += m.lifeToDateContributionsCents;
     s.recallableAll += BigInt(r.ltd_recallable!);
   }
@@ -168,16 +194,21 @@ export function renderCapitalStatementPdf(s: CapitalStatementData): Promise<Buff
       doc.moveDown(0.35);
     };
     const neg = (c: Cents) => (c === 0n ? formatAud(0n) : `(${formatAud(c)})`);
-    row('', cols, true);
-    row('Opening capital', data.map((d) => formatAud(d.openingCents)), true);
-    row('Contributions', data.map((d) => formatAud(d.contributionsCents)));
-    row('Distributions - return of capital', data.map((d) => neg(d.returnOfCapitalCents)));
-    row('Distributions - income and gains', data.map((d) => neg(d.incomeDistributionsCents)));
-    row('Share of income', data.map((d) => formatAud(d.allocatedIncomeCents)));
-    row('Share of fees and expenses', data.map((d) => formatAud(d.allocatedExpensesCents)));
-    row('Share of realised gains/(losses)', data.map((d) => formatAud(d.allocatedRealisedCents)));
-    row('Share of unrealised gains/(losses)', data.map((d) => formatAud(d.allocatedUnrealisedCents)));
-    row('Closing capital', data.map((d) => formatAud(d.closingCents)), true);
+    const movement = (title: string, d: Array<Omit<CapitalAccountMovement, 'vehicleName'>>) => {
+      row(title, cols, true);
+      row('Opening capital', d.map((x) => formatAud(x.openingCents)), true);
+      row('Contributions', d.map((x) => formatAud(x.contributionsCents)));
+      row('Distributions - return of capital', d.map((x) => neg(x.returnOfCapitalCents)));
+      row('Distributions - income and gains', d.map((x) => neg(x.incomeDistributionsCents)));
+      row('Share of income', d.map((x) => formatAud(x.allocatedIncomeCents)));
+      row('Share of fees and expenses', d.map((x) => formatAud(x.allocatedExpensesCents)));
+      row('Share of realised gains/(losses)', d.map((x) => formatAud(x.allocatedRealisedCents)));
+      row('Share of unrealised gains/(losses)', d.map((x) => formatAud(x.allocatedUnrealisedCents)));
+      row('Closing capital', d.map((x) => formatAud(x.closingCents)), true);
+      doc.moveDown(0.6);
+    };
+    movement(`Quarter: ${auDate(s.periodStart)} to ${auDate(s.periodEnd)}`, data);
+    movement(`Financial year to date: ${auDate(s.yearStart)} to ${auDate(s.periodEnd)}`, [...s.yearToDate.vehicles, s.yearToDate.total]);
     doc.moveDown(0.5);
     row('Contributions since inception', data.map((d) => formatAud(d.lifeToDateContributionsCents)));
     row('Distributions since inception', data.map((d) => formatAud(d.lifeToDateDistributionsCents)));
