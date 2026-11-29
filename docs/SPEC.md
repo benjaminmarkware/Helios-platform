@@ -114,7 +114,7 @@ Each computes a proposed result, validates it, then posts it as journals in one 
 1. **Capital call allocation** — GP sets each vehicle's amount and purpose split per call; every active, approved commitment participates pro rata to commitment; cent rounding with residual to largest allocation (flagged); blocks any over-draw across all vehicles; outputs lines, positions, call journals.
    Calls credit contributed capital whatever the purpose; fees and expenses are expensed when incurred (confirmed 29 Nov 2026).
 2. **Distribution allocation** — split by each investor's net contributed capital in that vehicle; recallable increases undrawn; outputs lines and distribution journals.
-3. **Quarter-end close** — allocate each P&L category to positions by capital, time-weighted for intra-quarter flows; outputs allocation journals, capital statements (QTD/YTD/LTD), locked period.
+3. **Quarter-end close** — allocate each P&L category to positions by net contributed capital in the vehicle at period end (decided 29 Nov 2026); outputs valuation and allocation journals, capital statements (quarter and since inception; YTD to follow), locked period.
 
 ## Controls catalogue
 
@@ -159,7 +159,7 @@ See `tests/acceptance/m1-scenario.yaml` for the machine-readable version (amount
 3. Registry: clients, funds, vehicles, investors, commitments, positions, maker-checker.
 4. Call engine: port the Airtable line generator; call journals; notices.
 5. Distribution engine: allocation by vehicle capital, recallable, payment journals.
-6. Quarter-end: P&L/valuation entry, time-weighted allocation, statements, close checklist and lock.
+6. Quarter-end: call receipts, P&L/valuation entry, allocation by capital at period end, statements, close checklist and lock.
 7. Admin interface: minimum screens to run the scenario by hand.
 8. Run the acceptance test end to end, incl. Step 4; record service levels.
 
@@ -172,5 +172,5 @@ After Milestone 1: Xero sync vs own GL, fee and waterfall engines, unit register
 | Language and framework | **Decided 28 Nov 2026: TypeScript** | — | Step 1 |
 | Hosting and data residency | **Decided 28 Nov 2026: PostgreSQL in Sydney**; managed provider still to choose | Managed services only | Provider before first deployment |
 | Books of record | Full GL in Helios, or Xero GL + Helios sub-ledger | Full GL in Helios, Xero sync optional | After M1 |
-| Quarter-end allocation basis | Time-weighted capital, or opening capital + flows | Time-weighted | Step 6 |
+| Quarter-end allocation basis | **Decided 29 Nov 2026: net contributed capital in the vehicle at period end** (closed-ended, first-close treatment; equalisation in M2) | — | Step 6 |
 | Trust vehicles | Units from start, or capital accounts first | Capital accounts first; unit register before Luna | Step 3 |

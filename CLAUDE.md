@@ -40,8 +40,11 @@ Read `docs/SPEC.md` before starting any task. The acceptance scenario in `tests/
 - **Capital calls credit contributed capital whatever the purpose** (investment, fees, expenses); fees and expenses are expensed when incurred and allocated at quarter-end (confirmed by Ben, 29 Nov 2026).
 - **No call notice without payment instructions:** notices are refused if any vehicle in the call lacks bank details (confirmed by Ben, 29 Nov 2026).
 - **Registry maker-checker:** every create or change to clients, funds, vehicles, accounts, investors, investor entities and commitments goes through an approved change request (`src/registry/changes.ts`); the database refuses registry writes made any other way.
+- **Quarter-end allocation basis:** each P&L category is allocated to positions by net contributed capital in that vehicle at period end. Closed-ended funds treat every investor as if they came in at first close, so there is no time-weighting; late closers are handled by equalisation (Milestone 2) (confirmed by Ben, 29 Nov 2026).
+- **Exclusions and excusals deferred to Milestone 2:** rare in practice; the allocation engine already takes an explicit participants list so they can narrow it later without a rebuild (confirmed by Ben, 29 Nov 2026).
+- **Periods lock only through an approved close:** prepared by one person, approved by another, and only if every close check passes; the database refuses any other lock.
 - **Database:** PostgreSQL, hosted in Sydney (AWS ap-southeast-2 region or equivalent); data stays in Australia (decided by Ben, 28 Nov 2026). Managed provider to be chosen before first deployment; local development uses Postgres in Docker.
 
 ## Open decisions (see docs/SPEC.md)
 
-Managed Postgres provider, books of record (own GL vs Xero), quarter-end allocation basis (leaning time-weighted), trust vehicles units vs capital accounts. Do not lock these in without Ben's confirmation.
+Managed Postgres provider, books of record (own GL vs Xero), trust vehicles units vs capital accounts. Do not lock these in without Ben's confirmation.

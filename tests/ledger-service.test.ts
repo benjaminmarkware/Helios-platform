@@ -8,7 +8,8 @@ import { allocateProRata } from '../src/money.js';
 import { commitmentBalances, positionCapital, trialBalance } from '../src/ledger/balances.js';
 import { LedgerError } from '../src/ledger/errors.js';
 import { postJournals, reverseJournal } from '../src/ledger/post.js';
-import { lockPeriod, reopenPeriod, startClosing } from '../src/ledger/periods.js';
+import { reopenPeriod, startClosing } from '../src/ledger/periods.js';
+import { approveClose, prepareClose } from '../src/close/quarter-end.js';
 import { createPosition, createTestFund, createUser, makePool, type TestFund } from './helpers.js';
 
 let pool: pg.Pool;
@@ -116,12 +117,17 @@ describe('trial balance', () => {
 });
 
 describe('period lifecycle', () => {
-  it('open -> closing -> locked -> reopened with a second approver', async () => {
+  it('open -> closing -> locked by an approved close -> reopened with a second approver', async () => {
     const f = await createTestFund(pool);
     const pid = f.vehicles.LP.periodId;
-    await expect(lockPeriod(pool, { actor: f.approver, periodId: pid })).rejects.toThrow('Only a closing period');
+    const prepare = () => prepareClose(pool, {
+      actor: f.preparer, periodId: pid, bankStatementBalanceCents: 0n, investmentsFairValueCents: 0n,
+    });
+    await expect(prepare()).rejects.toThrow('Start closing the period');
     await startClosing(pool, { actor: f.preparer, periodId: pid });
-    await lockPeriod(pool, { actor: f.approver, periodId: pid });
+    const closeId = await prepare();
+    await expect(approveClose(pool, { actor: f.preparer, closeId })).rejects.toThrow('someone else must approve');
+    await approveClose(pool, { actor: f.approver, closeId });
     await expect(postJournals(pool, {
       actor: f.preparer, preparedBy: f.preparer, approvedBy: f.approver, journals: [expense(f, 'LP', 1n)],
     })).rejects.toThrow('is locked');
