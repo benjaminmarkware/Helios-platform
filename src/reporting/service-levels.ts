@@ -5,7 +5,9 @@ import type pg from 'pg';
  *  - approval → notices: from the GP-side approval of a call or distribution to the last notice being issued.
  *  - period end → locked → statements: from the end of the quarter (midnight, Sydney time, after the period's last
  *    day) to every vehicle being closed and locked, and to capital statements being issued.
- *  - restatements: the number of times a closed and locked period was reopened. Target: zero.
+ *  - statements deadline: capital statements are due within 30 calendar days of the quarter-end date, i.e. by the
+ *    end of that 30th day, Sydney time (31/12 → due 30/01) (decided by Ben, 29 Nov 2026).
+ *  - restatements: the number of times a closed and locked period was reopened (decided by Ben, 29 Nov 2026). Target: zero.
  * Durations are in seconds. A negative figure means it happened before the period ended (only possible with test data).
  */
 
@@ -18,8 +20,42 @@ export interface EventServiceLevel {
   approvalToNoticesSeconds: number | null;
 }
 
+export const STATEMENT_DEADLINE_DAYS = 30;
+
+export type DeadlineStatus = 'met' | 'missed' | 'due' | 'overdue';
+
+/** The statements due date (ISO) for a quarter-end date: 30 calendar days later. */
+export function statementsDueDate(periodEnd: string): string {
+  const d = new Date(`${periodEnd}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + STATEMENT_DEADLINE_DAYS);
+  return d.toISOString().slice(0, 10);
+}
+
+/** The instant the deadline passes: midnight, Sydney time, at the end of the due date. */
+export function statementsDeadline(periodEnd: string): Date {
+  const due = new Date(`${statementsDueDate(periodEnd)}T00:00:00Z`);
+  due.setUTCDate(due.getUTCDate() + 1);
+  const iso = due.toISOString().slice(0, 10);
+  // Sydney is UTC+10 or UTC+11 (daylight saving); find the offset that applies at that local midnight.
+  for (const offset of [11, 10]) {
+    const instant = new Date(`${iso}T00:00:00Z`);
+    instant.setUTCHours(instant.getUTCHours() - offset);
+    const local = instant.toLocaleString('en-CA', { timeZone: 'Australia/Sydney', hourCycle: 'h23' });
+    if (local.startsWith(`${iso}, 00:00`)) return instant;
+  }
+  throw new Error(`Could not resolve Sydney midnight for ${iso}`);
+}
+
+export function deadlineStatus(periodEnd: string, statementsIssuedAt: Date | null, now: Date = new Date()): DeadlineStatus {
+  const deadline = statementsDeadline(periodEnd).getTime();
+  if (statementsIssuedAt) return statementsIssuedAt.getTime() < deadline ? 'met' : 'missed';
+  return now.getTime() < deadline ? 'due' : 'overdue';
+}
+
 export interface PeriodServiceLevel {
   periodEnd: string;
+  statementsDueDate: string;
+  deadlineStatus: DeadlineStatus;
   periodEndsAt: Date;
   allLockedAt: Date | null;
   statementsIssuedAt: Date | null;
@@ -35,7 +71,7 @@ export interface ServiceLevels {
 
 const secs = (a: Date | null, b: Date | null) => (a && b ? Math.round((b.getTime() - a.getTime()) / 1000) : null);
 
-export async function serviceLevels(db: pg.Pool | pg.PoolClient, fundId: string): Promise<ServiceLevels> {
+export async function serviceLevels(db: pg.Pool | pg.PoolClient, fundId: string, now: Date = new Date()): Promise<ServiceLevels> {
   const events = (await db.query<{ id: string; description: string | null; event_type: string; approved_at: Date; issued_at: Date | null }>(
     `SELECT fe.id, fe.description, fe.event_type, fe.approved_at,
             (SELECT max(d.issued_at) FROM document d WHERE d.fund_event_id = fe.id) AS issued_at
@@ -68,7 +104,9 @@ export async function serviceLevels(db: pg.Pool | pg.PoolClient, fundId: string)
     periods: periods.map((p) => {
       const allLockedAt = p.locked === p.vehicles ? p.locked_at : null;
       return {
-        periodEnd: p.period_end, periodEndsAt: p.ends_at, allLockedAt, statementsIssuedAt: p.issued_at,
+        periodEnd: p.period_end, statementsDueDate: statementsDueDate(p.period_end),
+        deadlineStatus: deadlineStatus(p.period_end, p.issued_at, now),
+        periodEndsAt: p.ends_at, allLockedAt, statementsIssuedAt: p.issued_at,
         periodEndToLockedSeconds: secs(p.ends_at, allLockedAt), periodEndToStatementsSeconds: secs(p.ends_at, p.issued_at),
       };
     }),

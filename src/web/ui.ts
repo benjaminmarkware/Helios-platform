@@ -45,7 +45,7 @@ export class UserError extends Error {
 
 export const STATUS_TONE: Record<string, string> = {
   draft: 'grey', pending: 'amber', pending_approval: 'amber', requested: 'amber', prepared: 'amber', closing: 'amber',
-  approved: 'green', posted: 'green', paid: 'green', active: 'green', open: 'green', locked: 'blue',
+  approved: 'green', posted: 'green', met: 'green', passed: 'green', overdue: 'red', missed: 'red', failed: 'red', due: 'amber', paid: 'green', active: 'green', open: 'green', locked: 'blue',
   rejected: 'red', cancelled: 'red',
 };
 export const badge = (s: string) => html`<span class="badge ${STATUS_TONE[s] ?? 'grey'}">${s.replace(/_/g, ' ')}</span>`;

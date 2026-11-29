@@ -8,6 +8,7 @@ import { approve, createDraft, submitForApproval } from '../src/events/fund-even
 import { buildCapitalStatements, financialYearStart } from '../src/documents/capital-statement.js';
 import { postJournals } from '../src/ledger/post.js';
 import { reopenPeriod, startClosing } from '../src/ledger/periods.js';
+import { deadlineStatus, statementsDeadline, statementsDueDate } from '../src/reporting/service-levels.js';
 import { createTestFund, makePool, type TestFund } from './helpers.js';
 
 describe('allocation engine (pure)', () => {
@@ -163,5 +164,23 @@ describe('receipts and the quarter-end close', () => {
       actor: g.preparer, periodId: g.vehicles.LP.periodId, bankStatementBalanceCents: 0n, investmentsFairValueCents: 0n,
     });
     await expect(approveClose(pool, { actor: g.approver, closeId })).rejects.toThrow('No unposted calls or distributions in the period: 1 unposted');
+  });
+});
+
+describe('statements deadline: 30 calendar days from the quarter-end date (Sydney time)', () => {
+  const sydney = (local: string, offsetHours: number) => new Date(new Date(`${local}Z`).getTime() - offsetHours * 3600_000);
+  it('is due 30 days after the quarter-end date, by the end of that day in Sydney', () => {
+    expect(statementsDueDate('2026-12-31')).toBe('2027-01-30');
+    expect(statementsDueDate('2027-03-31')).toBe('2027-04-30');
+    expect(statementsDueDate('2027-06-30')).toBe('2027-07-30');
+    expect(statementsDueDate('2027-09-30')).toBe('2027-10-30');
+    expect(statementsDeadline('2026-12-31').toISOString()).toBe('2027-01-30T13:00:00.000Z'); // daylight saving: UTC+11
+    expect(statementsDeadline('2027-06-30').toISOString()).toBe('2027-07-30T14:00:00.000Z'); // standard time: UTC+10
+  });
+  it('is met up to the last second of the due date and missed from midnight', () => {
+    expect(deadlineStatus('2026-12-31', sydney('2027-01-30T23:59:59', 11))).toBe('met');
+    expect(deadlineStatus('2026-12-31', sydney('2027-01-31T00:00:00', 11))).toBe('missed');
+    expect(deadlineStatus('2026-12-31', null, sydney('2027-01-15T09:00:00', 11))).toBe('due');
+    expect(deadlineStatus('2026-12-31', null, sydney('2027-01-31T00:00:01', 11))).toBe('overdue');
   });
 });

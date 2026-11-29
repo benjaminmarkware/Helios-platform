@@ -415,6 +415,8 @@ describe('Milestone 1 end to end', () => {
     expect(q.allLockedAt).not.toBeNull();
     expect(q.statementsIssuedAt).not.toBeNull();
     expect(q.statementsIssuedAt!.getTime()).toBeGreaterThanOrEqual(q.allLockedAt!.getTime());
+    expect(q.statementsDueDate).toBe('2027-01-30');
+    expect(q.deadlineStatus).toBe('met');
     expect(sl.restatements).toBe(0);
   });
 });

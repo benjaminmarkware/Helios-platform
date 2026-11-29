@@ -89,9 +89,11 @@ fundRoutes.get('/funds/:id', async (c) => {
     <h2>Service levels (measured by the system)</h2>
     ${table(['Call / distribution', 'Approved', 'Notices issued', 'Approval to notices'], sl.events.map((e) => html`<tr><td><a href="/events/${e.eventId}">${e.description || label(e.eventType)}</a></td>
       <td>${auTime(e.approvedAt)}</td><td>${auTime(e.noticesIssuedAt) || html`<span class="muted">not yet</span>`}</td><td>${formatDuration(e.approvalToNoticesSeconds)}</td></tr>`), 'No posted calls or distributions yet.')}
-    ${table(['Period end', 'Every vehicle locked', 'Statements issued', 'Period end to locked', 'Period end to statements'], sl.periods.map((p) => html`<tr><td>${au(p.periodEnd)}</td>
+    ${table(['Period end', 'Statements due', 'Deadline', 'Every vehicle locked', 'Statements issued', 'Period end to locked', 'Period end to statements'], sl.periods.map((p) => html`<tr><td>${au(p.periodEnd)}</td>
+      <td>${au(p.statementsDueDate)}</td><td>${badge(p.deadlineStatus)}</td>
       <td>${auTime(p.allLockedAt) || html`<span class="muted">not yet</span>`}</td><td>${auTime(p.statementsIssuedAt) || html`<span class="muted">not yet</span>`}</td>
       <td>${formatDuration(p.periodEndToLockedSeconds)}</td><td>${formatDuration(p.periodEndToStatementsSeconds)}</td></tr>`))}
+    <p class="muted">Target: capital statements issued within 30 calendar days of the quarter-end date.</p>
     <p>Restatements (closed periods reopened): <strong>${sl.restatements}</strong> <span class="muted">· target 0</span></p>`));
 });
 
