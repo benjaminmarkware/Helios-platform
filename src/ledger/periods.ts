@@ -28,18 +28,8 @@ export async function startClosing(pool: pg.Pool, args: { actor: string; periodI
   });
 }
 
-/**
- * Locks a closing period. In build step 6 this will also require every quarter-end control to pass.
- */
-export async function lockPeriod(pool: pg.Pool, args: { actor: string; periodId: string }): Promise<void> {
-  await withActor(pool, args.actor, async (c) => {
-    const st = await statusOf(c, args.periodId);
-    if (st !== 'closing') throw new LedgerError('invalid_state', `Only a closing period can be locked (it is ${st}).`);
-    await c.query(
-      "UPDATE period SET status = 'locked', locked_by = $2, locked_at = now() WHERE id = $1",
-      [args.periodId, args.actor]);
-  });
-}
+// Locking is done ONLY by an approved quarter-end close whose checks all pass: see src/close/quarter-end.ts.
+// The database refuses any other lock.
 
 /** Reopens a locked period. Needs a requester, a different approver and a reason; all recorded. */
 export async function reopenPeriod(

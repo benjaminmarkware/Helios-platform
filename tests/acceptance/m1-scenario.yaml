@@ -59,10 +59,33 @@ steps:
 
   - id: step3_quarter_end
     type: quarter_end
-    note: >
-      P&L and valuation inputs to be specified with Ben before build step 6
-      (quarter-end allocation basis is an open decision). Expected outcomes below are the controls that must hold.
+    period: { start: 2026-10-01, end: 2026-12-31 }
+    allocation_basis: net_contributed_capital_in_vehicle_at_period_end   # decided by Ben, 29 Nov 2026
+    # Test inputs (illustrative, chosen to give round numbers). Amounts in cents.
+    receipts: all_call_lines_in_full          # received 2026-12-08
+    banking_verified_for: [A, B, C, D, E]     # needed before the distribution can be paid
+    distribution_paid: 2026-12-12
+    journals:
+      - { vehicle: LP, date: 2026-12-09, what: buy investment,           debit: investments_cost, credit: cash, amount: 480000000 }
+      - { vehicle: LP, date: 2026-12-09, what: pay management fee,       debit: management_fees,  credit: cash, amount: 20000000 }
+      - { vehicle: LP, date: 2026-12-31, what: interest received,        debit: cash, credit: interest_income,  amount: 12000000 }
+      - { vehicle: TA, date: 2026-12-09, what: buy investment,           debit: investments_cost, credit: cash, amount: 333333333 }
+      - { vehicle: TA, date: 2026-12-10, what: partial realisation at cost, debit: cash, credit: investments_cost, amount: 100000000 }
+      - { vehicle: TB, date: 2026-12-09, what: pay fund expenses,        debit: fund_expenses,    credit: cash, amount: 100000000 }
+    close_inputs:                             # bank statement balance and investments fair value at 31/12/2026
+      LP: { bank: 12000000, fair_value: 530000000 }   # $500,000 uplift on cost of $4,800,000
+      TA: { bank: 0,        fair_value: 233333333 }
+      TB: { bank: 0,        fair_value: 0 }
     expect:
+      allocations:                            # each investor's share, profit positive
+        LP:
+          allocated_income:     { A: 1800000,  B: 3750000,   C: 3000000,   D: 2250000,  E: 1200000 }
+          allocated_expenses:   { A: -3000000, B: -6250000,  C: -5000000,  D: -3750000, E: -2000000 }
+          allocated_unrealised: { A: 7500000,  B: 15625000,  C: 12500000,  D: 9375000,  E: 5000000 }
+        TB:
+          allocated_expenses:   { A: -15000000, B: -31250000, C: -25000000, D: -18750000, E: -10000000 }
+      closing_capital:                        # Investor A, by vehicle and in total
+        A: { LP: 81300000, TA: 35000000, TB: 0, total: 116300000 }
       position_capital_equals_vehicle_equity: true
       bank_tie_out_passes: true
       investment_tie_out_passes: true

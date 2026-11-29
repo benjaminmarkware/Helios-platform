@@ -14,7 +14,29 @@ import { issueDistributionNotices } from '../../src/documents/distribution-notic
 import { issueCallNotices } from '../../src/documents/call-notice.js';
 import { fileStore } from '../../src/documents/store.js';
 import { commitmentBalances, trialBalance } from '../../src/ledger/balances.js';
-import { createTestFund, makePool, type TestFund } from '../helpers.js';
+import { createTestFund, makePool, viaRegistry, type TestFund } from '../helpers.js';
+import { approveDistributionPayment, requestDistributionPayment } from '../../src/engines/post-distribution.js';
+import { approveReceipts, callLinesOutstanding, recordReceipts } from '../../src/engines/receipts.js';
+import { postJournals } from '../../src/ledger/post.js';
+import { startClosing } from '../../src/ledger/periods.js';
+import { approveClose, prepareClose } from '../../src/close/quarter-end.js';
+import { buildCapitalStatements, issueCapitalStatements } from '../../src/documents/capital-statement.js';
+import type { AccountRole } from '../../src/ledger/chart.js';
+import type { Change } from '../../src/registry/changes.js';
+
+type V = 'LP' | 'TA' | 'TB';
+interface QuarterEndStep {
+  period: { start: string; end: string };
+  banking_verified_for: string[];
+  distribution_paid: string;
+  journals: Array<{ vehicle: V; date: string; what: string; debit: AccountRole; credit: AccountRole; amount: number }>;
+  close_inputs: Record<V, { bank: number; fair_value: number }>;
+  expect: {
+    allocations: Record<string, Record<string, Record<string, number>>>;
+    closing_capital: { A: { LP: number; TA: number; TB: number; total: number } };
+    capital_statements_generated: number;
+  };
+}
 
 // The Milestone 1 acceptance scenario (m1-scenario.yaml) is the definition of done.
 // Part 1 checks the scenario's own figures are internally consistent and match the allocation rules,
@@ -107,6 +129,8 @@ describe('acceptance scenario figures are consistent', () => {
 describe('Milestone 1 end to end', () => {
   let pool: pg.Pool;
   let f: TestFund;
+  let callEventId: string;
+  let distributionEventId: string;
   beforeAll(async () => {
     pool = makePool();
     f = await createTestFund(pool, scenario.fund.commitments.map((x) => ({ investor: x.investor, amountCents: c(x.amount) })));
@@ -129,6 +153,7 @@ describe('Milestone 1 end to end', () => {
     await expect(approve(pool, { actor: f.preparer, eventId })).rejects.toThrow(/someone else must approve/);
     await approve(pool, { actor: f.approver, eventId });
     const posted = await postCapitalCall(pool, { actor: f.approver, eventId });
+    callEventId = eventId;
 
     expect(posted.totalCents).toBe(c(call.expect.event_total!));
     expect(posted.investorLines).toBe(call.expect.investor_lines);
@@ -177,6 +202,7 @@ describe('Milestone 1 end to end', () => {
     await submitForApproval(pool, { actor: f.preparer, eventId });
     await approve(pool, { actor: f.approver, eventId });
     const posted = await postDistribution(pool, { actor: f.approver, eventId });
+    distributionEventId = eventId;
     expect(posted.totalCents).toBe(c(comp.total));
     expect(posted.roundingAdjustments).toBe(0);
 
@@ -199,6 +225,85 @@ describe('Milestone 1 end to end', () => {
     });
     expect(notices).toHaveLength(5);
   });
-  it.todo('Build step 6: run the step 3 quarter-end, generate capital statements and lock the period');
+  it('step 3: receipts, operations, quarter-end close with every check, capital statements — every figure to the cent', async () => {
+    const qe = step('step3_quarter_end') as unknown as QuarterEndStep;
+    const reg = (change: Change) => viaRegistry(pool, f.preparer, f.approver, change);
+
+    // Receipts: every call line received in full.
+    const lines = await callLinesOutstanding(pool, callEventId);
+    const batch = await recordReceipts(pool, {
+      actor: f.preparer,
+      receipts: lines.map((l) => ({ investorLineId: l.investorLineId, amountCents: l.outstandingCents, receivedDate: '2026-12-08' })),
+    });
+    await approveReceipts(pool, { actor: f.approver, batchId: batch });
+
+    // Operations for the quarter, each a balanced journal approved by a second person.
+    await postJournals(pool, {
+      actor: f.preparer, preparedBy: f.preparer, approvedBy: f.approver,
+      journals: qe.journals.map((j) => {
+        const v = f.vehicles[j.vehicle];
+        return {
+          vehicleId: v.id, date: j.date, description: j.what, sourceType: 'manual' as const,
+          lines: [
+            { accountId: v.accounts[j.debit], amountCents: c(j.amount) },
+            { accountId: v.accounts[j.credit], amountCents: -c(j.amount) },
+          ],
+        };
+      }),
+    });
+
+    // Pay the Trust A distribution — only possible once every payee's bank details are verified.
+    for (const inv of qe.banking_verified_for) {
+      const ent = (await pool.query('SELECT investor_entity_id FROM commitment WHERE id = $1', [f.commitments[inv]])).rows[0].investor_entity_id;
+      await reg({ kind: 'update_investor_entity', investorEntityId: ent,
+        bank: { accountName: `Investor ${inv} Pty Ltd`, bsb: '062-000', accountNumber: `9000000${investors.indexOf(inv)}` } });
+      await reg({ kind: 'verify_banking', investorEntityId: ent, method: 'phone_callback' });
+    }
+    const paymentId = await requestDistributionPayment(pool, { actor: f.preparer, eventId: distributionEventId, paymentDate: qe.distribution_paid });
+    await approveDistributionPayment(pool, { actor: f.approver, paymentId });
+
+    // Close each vehicle: prepared by one person, approved by another; checks must pass before the period locks.
+    for (const v of ['LP', 'TA', 'TB'] as const) {
+      await startClosing(pool, { actor: f.preparer, periodId: f.vehicles[v].periodId });
+      const inputs = qe.close_inputs[v];
+      const closeId = await prepareClose(pool, {
+        actor: f.preparer, periodId: f.vehicles[v].periodId,
+        bankStatementBalanceCents: c(inputs.bank), investmentsFairValueCents: c(inputs.fair_value),
+      });
+      const result = await approveClose(pool, { actor: f.approver, closeId });
+      expect(result.checks.every((x) => x.passed), `${v} checks`).toBe(true);
+      const status = (await pool.query('SELECT status FROM period WHERE id = $1', [f.vehicles[v].periodId])).rows[0].status;
+      expect(status).toBe('locked');
+    }
+
+    // Each investor's share of each result, by vehicle.
+    for (const [vehicle, byRole] of Object.entries(qe.expect.allocations)) {
+      for (const [role, byInvestor] of Object.entries(byRole)) {
+        for (const [inv, expected] of Object.entries(byInvestor)) {
+          const { rows } = await pool.query<{ s: string }>(
+            `SELECT (-coalesce(sum(l.amount_cents), 0))::text AS s
+             FROM journal_line l JOIN account a ON a.id = l.account_id JOIN position p ON p.id = l.position_id
+             WHERE a.role = $1 AND p.vehicle_id = $2 AND p.commitment_id = $3`,
+            [role, f.vehicles[vehicle as 'LP' | 'TA' | 'TB'].id, f.commitments[inv]]);
+          expect(BigInt(rows[0]!.s), `${vehicle} ${role} ${inv}`).toBe(c(expected));
+        }
+      }
+    }
+
+    // Capital statements.
+    const statements = await buildCapitalStatements(pool, { fundId: f.fundId, periodEnd: qe.period.end });
+    expect(statements).toHaveLength(qe.expect.capital_statements_generated);
+    const a = statements.find((st) => st.commitmentId === f.commitments.A)!;
+    const exp = qe.expect.closing_capital.A;
+    const closing = (name: string) => a.vehicles.find((v) => v.vehicleName.endsWith(name))!.closingCents;
+    expect([closing('LP'), closing('Trust A'), closing('Trust B'), a.total.closingCents])
+      .toEqual([c(exp.LP), c(exp.TA), c(exp.TB), c(exp.total)]);
+    expect(a.undrawnCents).toBe(c(step('step2_distribution').expect.undrawn_after!.A!));
+    const issued = await issueCapitalStatements(pool, {
+      actor: f.approver, fundId: f.fundId, periodEnd: qe.period.end,
+      store: fileStore(await mkdtemp(path.join(tmpdir(), 'helios-m1-'))),
+    });
+    expect(issued).toHaveLength(5);
+  });
   it.todo('Build step 8: every control in step 4 is refused with a clear reason and an audit entry');
 });

@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type pg from 'pg';
 import { withActor } from '../src/db/actor.js';
+import { approveClose, prepareClose } from '../src/close/quarter-end.js';
 import { createPosition, createTestFund, makePool, postJournal, type TestFund } from './helpers.js';
 
 // These tests prove the ledger rules are enforced by the DATABASE itself,
@@ -33,6 +34,14 @@ const callJournal = (amount: bigint, overrides: Partial<Parameters<typeof postJo
     ],
     ...overrides,
   });
+
+/** Closes a period through the real quarter-end close (prepared by one person, approved by another). */
+async function closePeriod(g: TestFund, periodId: string, bankCents: bigint) {
+  const closeId = await prepareClose(pool, {
+    actor: g.preparer, periodId, bankStatementBalanceCents: bankCents, investmentsFairValueCents: 0n,
+  });
+  await approveClose(pool, { actor: g.approver, closeId });
+}
 
 const countJournals = async () =>
   Number((await pool.query('SELECT count(*) AS n FROM journal')).rows[0].n);
@@ -152,7 +161,7 @@ describe('periods', () => {
         actor: g.preparer, vehicleId: v.id, periodId: v.periodId, date: '2026-12-31',
         preparedBy: g.preparer, approvedBy: g.approver, sourceType,
         lines: [
-          { accountId: v.accounts.fund_expenses!, amountCents: 100n },
+          { accountId: v.accounts.other_receivables!, amountCents: 100n },
           { accountId: v.accounts.cash!, amountCents: -100n },
         ],
       });
@@ -161,16 +170,19 @@ describe('periods', () => {
     await expect(post('manual')).rejects.toThrow(/period is closing/);
     await post('quarter_end');
 
-    await withActor(pool, g.preparer, (c) =>
-      c.query("UPDATE period SET status = 'locked', locked_by = $2, locked_at = now() WHERE id = $1", [v.periodId, g.approver]));
+    // Locking directly is refused: only an approved close whose checks pass can lock.
+    await expect(withActor(pool, g.preparer, (c) =>
+      c.query("UPDATE period SET status = 'locked', locked_by = $2, locked_at = now() WHERE id = $1", [v.periodId, g.approver]),
+    )).rejects.toThrow(/only be locked by an approved quarter-end close/);
+    await closePeriod(g, v.periodId, -100n);
     await expect(post('quarter_end')).rejects.toThrow(/is locked/);
   });
 
   it('reopening a locked period needs a requester, a different approver and a reason', async () => {
     const g = await createTestFund(pool);
     const pid = g.vehicles.LP.periodId;
-    await withActor(pool, g.preparer, (c) =>
-      c.query("UPDATE period SET status = 'locked', locked_by = $2, locked_at = now() WHERE id = $1", [pid, g.approver]));
+    await withActor(pool, g.preparer, (c) => c.query("UPDATE period SET status = 'closing' WHERE id = $1", [pid]));
+    await closePeriod(g, pid, 0n);
 
     const reopen = (requester: string | null, approver: string | null, reason: string | null) =>
       withActor(pool, g.preparer, (c) =>
