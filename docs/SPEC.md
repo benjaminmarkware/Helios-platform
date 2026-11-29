@@ -112,6 +112,7 @@ Periods: open, closing (quarter-end journals only), locked (all checks passed). 
 Each computes a proposed result, validates it, then posts it as journals in one transaction. Engines are pure functions over ledger state.
 
 1. **Capital call allocation** — GP sets each vehicle's amount and purpose split per call; every active, approved commitment participates pro rata to commitment; cent rounding with residual to largest allocation (flagged); blocks any over-draw across all vehicles; outputs lines, positions, call journals.
+   Calls credit contributed capital whatever the purpose; fees and expenses are expensed when incurred (confirmed 29 Nov 2026).
 2. **Distribution allocation** — split by each investor's net contributed capital in that vehicle; recallable increases undrawn; outputs lines and distribution journals.
 3. **Quarter-end close** — allocate each P&L category to positions by capital, time-weighted for intra-quarter flows; outputs allocation journals, capital statements (QTD/YTD/LTD), locked period.
 

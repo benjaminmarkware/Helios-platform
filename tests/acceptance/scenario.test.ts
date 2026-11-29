@@ -9,6 +9,8 @@ import { parse } from 'yaml';
 import { allocateProRata } from '../../src/money.js';
 import { approve, createDraft, submitForApproval, type Purpose } from '../../src/events/fund-events.js';
 import { postCapitalCall } from '../../src/engines/post-call.js';
+import { postDistribution } from '../../src/engines/post-distribution.js';
+import { issueDistributionNotices } from '../../src/documents/distribution-notice.js';
 import { issueCallNotices } from '../../src/documents/call-notice.js';
 import { fileStore } from '../../src/documents/store.js';
 import { commitmentBalances, trialBalance } from '../../src/ledger/balances.js';
@@ -161,7 +163,42 @@ describe('Milestone 1 end to end', () => {
     expect(notices.find((n) => n.commitmentId === f.commitments.A)!.totalCents).toBe(140_000_000n); // $1,400,000.00
   });
 
-  it.todo('Build step 5: post the step 2 distribution through the distribution engine and match every figure');
+  it('step 2: the Trust A distribution, split by capital in Trust A, recallable added back — every figure to the cent', async () => {
+    const dist = step('step2_distribution');
+    const comp = dist.components![0]!;
+    const eventId = await createDraft(pool, {
+      actor: f.preparer, fundId: f.fundId, eventType: 'distribution', eventDate: '2026-12-10',
+      description: 'Acceptance scenario distribution',
+      components: [{
+        vehicleId: f.vehicles[comp.vehicle as 'TA'].id,
+        amounts: [{ purpose: 'return_of_capital', amountCents: c(comp.types!.return_of_capital!), recallableCents: c(comp.recallable!) }],
+      }],
+    });
+    await submitForApproval(pool, { actor: f.preparer, eventId });
+    await approve(pool, { actor: f.approver, eventId });
+    const posted = await postDistribution(pool, { actor: f.approver, eventId });
+    expect(posted.totalCents).toBe(c(comp.total));
+    expect(posted.roundingAdjustments).toBe(0);
+
+    const { rows } = await pool.query<{ legal_name: string; amount_cents: bigint }>(
+      `SELECT ie.legal_name, il.amount_cents
+       FROM investor_line il
+       JOIN event_component ec ON ec.id = il.component_id
+       JOIN position p ON p.id = il.position_id JOIN commitment cm ON cm.id = p.commitment_id
+       JOIN investor_entity ie ON ie.id = cm.investor_entity_id
+       WHERE ec.fund_event_id = $1`, [eventId]);
+    for (const [inv, amt] of Object.entries(dist.expect.lines!.TA!)) {
+      expect(rows.find((r) => r.legal_name === `Investor ${inv} Pty Ltd`)?.amount_cents, inv).toBe(c(amt));
+    }
+    expect((await trialBalance(pool, f.vehicles.TA.id, '2026-12-31')).netCents).toBe(0n);
+    const a = (await commitmentBalances(pool, f.fundId)).find((b) => b.commitmentId === f.commitments.A)!;
+    expect(a.undrawnCents).toBe(c(dist.expect.undrawn_after!.A!));
+
+    const notices = await issueDistributionNotices(pool, {
+      actor: f.approver, eventId, store: fileStore(await mkdtemp(path.join(tmpdir(), 'helios-m1-'))),
+    });
+    expect(notices).toHaveLength(5);
+  });
   it.todo('Build step 6: run the step 3 quarter-end, generate capital statements and lock the period');
   it.todo('Build step 8: every control in step 4 is refused with a clear reason and an audit entry');
 });
