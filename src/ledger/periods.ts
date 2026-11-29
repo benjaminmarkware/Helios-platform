@@ -36,15 +36,21 @@ export async function reopenPeriod(
   pool: pg.Pool,
   args: { actor: string; periodId: string; requestedBy: string; approvedBy: string; reason: string },
 ): Promise<void> {
+  await withActor(pool, args.actor, (c) => reopenPeriodIn(c, args));
+}
+
+/** Same as reopenPeriod, inside a transaction the caller already holds. */
+export async function reopenPeriodIn(
+  c: pg.PoolClient,
+  args: { periodId: string; requestedBy: string; approvedBy: string; reason: string },
+): Promise<void> {
   if (args.requestedBy === args.approvedBy) {
     throw new LedgerError('maker_checker', 'Reopening a locked period needs an approver other than the requester.');
   }
   if (!args.reason.trim()) throw new LedgerError('reason_required', 'Reopening a locked period needs a reason.');
-  await withActor(pool, args.actor, async (c) => {
-    const st = await statusOf(c, args.periodId);
-    if (st !== 'locked') throw new LedgerError('invalid_state', `Only a locked period can be reopened (it is ${st}).`);
-    await c.query(
-      `UPDATE period SET status = 'open', reopen_requested_by = $2, reopen_approved_by = $3, reopen_reason = $4
-       WHERE id = $1`, [args.periodId, args.requestedBy, args.approvedBy, args.reason]);
-  });
+  const st = await statusOf(c, args.periodId);
+  if (st !== 'locked') throw new LedgerError('invalid_state', `Only a locked period can be reopened (it is ${st}).`);
+  await c.query(
+    `UPDATE period SET status = 'open', reopen_requested_by = $2, reopen_approved_by = $3, reopen_reason = $4
+     WHERE id = $1`, [args.periodId, args.requestedBy, args.approvedBy, args.reason]);
 }
