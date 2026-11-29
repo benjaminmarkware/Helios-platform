@@ -12,6 +12,9 @@ beforeAll(async () => {
 });
 afterAll(async () => pool.end());
 
+const submit = (eventId: string) =>
+  withActor(pool, f.preparer, (c) => c.query("UPDATE fund_event SET status = 'pending_approval' WHERE id = $1", [eventId]));
+
 async function draftCall(): Promise<{ eventId: string; componentId: string }> {
   return withActor(pool, f.preparer, async (c) => {
     const eventId = (await c.query<{ id: string }>(
@@ -38,6 +41,7 @@ describe('fund events', () => {
 
   it('refuses approval by the person who prepared the event', async () => {
     const { eventId } = await draftCall();
+    await submit(eventId);
     await expect(
       withActor(pool, f.preparer, (c) =>
         c.query("UPDATE fund_event SET status = 'approved', approved_by = $2, approved_at = now() WHERE id = $1",
@@ -47,6 +51,7 @@ describe('fund events', () => {
 
   it('refuses approval without a named approver', async () => {
     const { eventId } = await draftCall();
+    await submit(eventId);
     await expect(
       withActor(pool, f.preparer, (c) => c.query("UPDATE fund_event SET status = 'approved' WHERE id = $1", [eventId])),
     ).rejects.toThrow(/fund_event_approval_recorded/);
@@ -54,6 +59,7 @@ describe('fund events', () => {
 
   it('freezes the vehicle split once the event leaves draft', async () => {
     const { eventId, componentId } = await draftCall();
+    await submit(eventId);
     await withActor(pool, f.approver, (c) =>
       c.query("UPDATE fund_event SET status = 'approved', approved_by = $2, approved_at = now() WHERE id = $1",
         [eventId, f.approver]));
@@ -67,14 +73,19 @@ describe('fund events', () => {
     ).rejects.toThrow(/only change while the event is a draft/);
   });
 
-  it('cannot change at all once posted', async () => {
+  it('only moves along the allowed path (no jumping from draft straight to approved or posted)', async () => {
     const { eventId } = await draftCall();
-    await withActor(pool, f.approver, (c) =>
-      c.query("UPDATE fund_event SET status = 'posted', approved_by = $2, approved_at = now() WHERE id = $1",
-        [eventId, f.approver]));
-    await expect(
-      withActor(pool, f.preparer, (c) => c.query("UPDATE fund_event SET description = 'x' WHERE id = $1", [eventId])),
-    ).rejects.toThrow(/posted and can no longer change/);
+    for (const status of ['approved', 'posted']) {
+      await expect(withActor(pool, f.approver, (c) =>
+        c.query('UPDATE fund_event SET status = $2, approved_by = $3, approved_at = now() WHERE id = $1',
+          [eventId, status, f.approver]))).rejects.toThrow(/cannot go from draft to/);
+    }
+  });
+
+  it('cannot be deleted', async () => {
+    const { eventId } = await draftCall();
+    await expect(withActor(pool, f.preparer, (c) => c.query('DELETE FROM fund_event WHERE id = $1', [eventId])))
+      .rejects.toThrow(/cannot be deleted/);
   });
 
   it('refuses a component for a vehicle from another fund', async () => {

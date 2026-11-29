@@ -34,7 +34,7 @@ steps:
       event_total: 933333333                # $9,333,333.33
       investor_lines: 15
       positions_created: 15
-      notices: 5                            # one combined notice per investor
+      notices: 5                            # one combined notice per investor (Investor A: $1,400,000.00)
       lines:                                # cents, by vehicle then investor
         LP: { A: 75000000, B: 156250000, C: 125000000, D: 93750000, E: 50000000 }
         TA: { A: 50000000, B: 104166667, C: 83333333,  D: 62500000, E: 33333333 }

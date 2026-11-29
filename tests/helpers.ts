@@ -63,9 +63,9 @@ export async function createTestFund(
     kind: 'create_fund', clientId, name: 'Test Fund I', isTest: true,
     firstPeriod: { startDate: '2026-10-01', endDate: '2026-12-31' },
     vehicles: [
-      { code: 'LP', name: 'Test Fund I LP', vehicleType: 'limited_partnership', accountingBasis: 'capital_account' },
-      { code: 'TA', name: 'Test Fund I Trust A', vehicleType: 'unit_trust', accountingBasis: 'capital_account' },
-      { code: 'TB', name: 'Test Fund I Trust B', vehicleType: 'unit_trust', accountingBasis: 'capital_account' },
+      { code: 'LP', name: 'Test Fund I LP', vehicleType: 'limited_partnership', accountingBasis: 'capital_account', bank: { accountName: 'Test Fund I LP', bsb: '062-000', accountNumber: '11111111' } },
+      { code: 'TA', name: 'Test Fund I Trust A', vehicleType: 'unit_trust', accountingBasis: 'capital_account', bank: { accountName: 'Test Fund I Trust A', bsb: '062-000', accountNumber: '22222222' } },
+      { code: 'TB', name: 'Test Fund I Trust B', vehicleType: 'unit_trust', accountingBasis: 'capital_account', bank: { accountName: 'Test Fund I Trust B', bsb: '062-000', accountNumber: '33333333' } },
     ],
   });
 

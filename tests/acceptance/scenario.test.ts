@@ -1,9 +1,18 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type pg from 'pg';
 import { parse } from 'yaml';
 import { allocateProRata } from '../../src/money.js';
+import { approve, createDraft, submitForApproval, type Purpose } from '../../src/events/fund-events.js';
+import { postCapitalCall } from '../../src/engines/post-call.js';
+import { issueCallNotices } from '../../src/documents/call-notice.js';
+import { fileStore } from '../../src/documents/store.js';
+import { commitmentBalances, trialBalance } from '../../src/ledger/balances.js';
+import { createTestFund, makePool, type TestFund } from '../helpers.js';
 
 // The Milestone 1 acceptance scenario (m1-scenario.yaml) is the definition of done.
 // Part 1 checks the scenario's own figures are internally consistent and match the allocation rules,
@@ -93,8 +102,65 @@ describe('acceptance scenario figures are consistent', () => {
   });
 });
 
-describe('Milestone 1 end to end (to be built)', () => {
-  it.todo('Build step 4: post the step 1 capital call through the call engine and match every figure');
+describe('Milestone 1 end to end', () => {
+  let pool: pg.Pool;
+  let f: TestFund;
+  beforeAll(async () => {
+    pool = makePool();
+    f = await createTestFund(pool, scenario.fund.commitments.map((x) => ({ investor: x.investor, amountCents: c(x.amount) })));
+  });
+  afterAll(async () => pool.end());
+
+  it('step 1: the capital call, prepared, approved, posted and noticed — every figure to the cent', async () => {
+    const call = step('step1_capital_call');
+    const vehicleId = (code: string) => f.vehicles[code as 'LP' | 'TA' | 'TB'].id;
+
+    const eventId = await createDraft(pool, {
+      actor: f.preparer, fundId: f.fundId, eventType: 'capital_call', eventDate: '2026-12-01', dueDate: '2026-12-15',
+      description: 'Acceptance scenario call',
+      components: call.components!.map((comp) => ({
+        vehicleId: vehicleId(comp.vehicle),
+        amounts: Object.entries(comp.purposes!).map(([purpose, amt]) => ({ purpose: purpose as Purpose, amountCents: c(amt) })),
+      })),
+    });
+    await submitForApproval(pool, { actor: f.preparer, eventId });
+    await expect(approve(pool, { actor: f.preparer, eventId })).rejects.toThrow(/someone else must approve/);
+    await approve(pool, { actor: f.approver, eventId });
+    const posted = await postCapitalCall(pool, { actor: f.approver, eventId });
+
+    expect(posted.totalCents).toBe(c(call.expect.event_total!));
+    expect(posted.investorLines).toBe(call.expect.investor_lines);
+    expect(posted.positionsCreated).toBe(15);
+    expect(posted.roundingAdjustments).toBe(call.expect.rounding_residuals);
+
+    // Every investor line, by vehicle and investor, exactly as the scenario expects.
+    const { rows } = await pool.query<{ code: string; legal_name: string; amount_cents: bigint }>(
+      `SELECT v.code, ie.legal_name, il.amount_cents
+       FROM investor_line il
+       JOIN event_component ec ON ec.id = il.component_id JOIN vehicle v ON v.id = ec.vehicle_id
+       JOIN position p ON p.id = il.position_id JOIN commitment cm ON cm.id = p.commitment_id
+       JOIN investor_entity ie ON ie.id = cm.investor_entity_id
+       WHERE ec.fund_event_id = $1`, [eventId]);
+    for (const [vehicle, byInvestor] of Object.entries(call.expect.lines!)) {
+      for (const [inv, amt] of Object.entries(byInvestor)) {
+        const line = rows.find((r) => r.code === vehicle && r.legal_name === `Investor ${inv} Pty Ltd`);
+        expect(line?.amount_cents, `${vehicle} / ${inv}`).toBe(c(amt));
+      }
+    }
+
+    for (const v of ['LP', 'TA', 'TB'] as const) {
+      expect((await trialBalance(pool, f.vehicles[v].id, '2026-12-31')).netCents).toBe(0n);
+    }
+    const a = (await commitmentBalances(pool, f.fundId)).find((b) => b.commitmentId === f.commitments.A)!;
+    expect(a.undrawnCents).toBe(c(call.expect.undrawn_after!.A!));
+
+    const notices = await issueCallNotices(pool, {
+      actor: f.approver, eventId, store: fileStore(await mkdtemp(path.join(tmpdir(), 'helios-m1-'))),
+    });
+    expect(notices).toHaveLength(5);
+    expect(notices.find((n) => n.commitmentId === f.commitments.A)!.totalCents).toBe(140_000_000n); // $1,400,000.00
+  });
+
   it.todo('Build step 5: post the step 2 distribution through the distribution engine and match every figure');
   it.todo('Build step 6: run the step 3 quarter-end, generate capital statements and lock the period');
   it.todo('Build step 8: every control in step 4 is refused with a clear reason and an audit entry');

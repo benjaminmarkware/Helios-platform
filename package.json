@@ -22,11 +22,13 @@
   },
   "homepage": "https://github.com/benjaminmarkware/helios-platform#readme",
   "dependencies": {
+    "pdfkit": "^0.21.0",
     "pg": "^8.23.1",
     "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
+    "@types/pdfkit": "^0.17.7",
     "@types/pg": "^8.23.1",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
