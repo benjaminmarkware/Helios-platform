@@ -94,7 +94,7 @@ describe('maker-checker', () => {
     await expect(callJournal(100n, { approvedBy: f.preparer })).rejects.toThrow(/journal_maker_checker/);
   });
 
-  it('refuses a commitment approved by its own preparer', async () => {
+  it('refuses a commitment written directly, outside an approved registry change', async () => {
     await expect(
       withActor(pool, f.preparer, (c) =>
         c.query(
@@ -103,7 +103,7 @@ describe('maker-checker', () => {
           [f.preparer, f.commitments.A],
         ),
       ),
-    ).rejects.toThrow(/commitment_maker_checker/);
+    ).rejects.toThrow(/need an approved change request/);
   });
 });
 
@@ -218,7 +218,9 @@ describe('capital accounts and vehicles', () => {
 
 describe('audit trail', () => {
   it('refuses any change that does not name who made it', async () => {
-    await expect(pool.query("INSERT INTO investor (name) VALUES ('Anonymous')")).rejects.toThrow(/No actor set/);
+    await expect(
+      pool.query('INSERT INTO position (commitment_id, vehicle_id) VALUES ($1, $2)', [f.commitments.A, f.vehicles.TB.id]),
+    ).rejects.toThrow(/No actor set/);
   });
 
   it('records who changed what, and the audit log itself cannot be altered', async () => {

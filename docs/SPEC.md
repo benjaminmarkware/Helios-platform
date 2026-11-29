@@ -92,6 +92,8 @@ Each vehicle has its own double-entry ledger; each investor's capital account is
 | Equity (by position) | Contributed capital, Distributions — return of capital, Distributions — income/gains, Allocated income, Allocated expenses, Allocated realised gain/(loss), Allocated unrealised gain/(loss) |
 | Income and expenses | Interest income, Other income, Management fees, Fund expenses, Realised gain/(loss), Unrealised gain/(loss) movement |
 
+Recallable return of capital is booked to its own equity account (3110, "Distributions – return of capital (recallable)") so undrawn can add it back straight from the ledger — confirmed by Ben, 29 Nov 2026.
+
 Posting rules: debits = credits to the cent; valid accounts; open period; approver ≠ preparer for investor-affecting journals; one transaction; equity lines carry a position; posted journals immutable (reverse + replace with reason).
 
 Periods: open, closing (quarter-end journals only), locked (all checks passed). Reopen needs a second approver + audit entry.
