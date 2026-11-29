@@ -9,7 +9,8 @@
   "scripts": {
     "db:migrate": "tsx src/db/migrate.ts",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "admin": "tsx src/web/server.ts"
   },
   "repository": {
     "type": "git",
@@ -22,6 +23,8 @@
   },
   "homepage": "https://github.com/benjaminmarkware/helios-platform#readme",
   "dependencies": {
+    "@hono/node-server": "^2.1.11",
+    "hono": "^4.13.23",
     "pdfkit": "^0.21.0",
     "pg": "^8.23.1",
     "yaml": "^2.9.1"

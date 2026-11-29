@@ -116,8 +116,16 @@ export async function reverseJournal(
   pool: pg.Pool,
   args: { actor: string; journalId: string; reason: string; preparedBy: string; approvedBy: string; date?: string },
 ): Promise<string> {
+  return withActor(pool, args.actor, (c) => reverseJournalIn(c, args));
+}
+
+/** Same as reverseJournal, inside a transaction the caller already holds. */
+export async function reverseJournalIn(
+  client: pg.PoolClient,
+  args: { actor: string; journalId: string; reason: string; preparedBy: string; approvedBy: string; date?: string },
+): Promise<string> {
   if (!args.reason.trim()) throw new LedgerError('reason_required', 'A reversal needs a reason.');
-  const head = await pool.query<{ vehicle_id: string; journal_date: string; description: string; source_type: string }>(
+  const head = await client.query<{ vehicle_id: string; journal_date: string; description: string; source_type: string }>(
     `SELECT vehicle_id, to_char(journal_date, 'YYYY-MM-DD') AS journal_date, description, source_type
      FROM journal WHERE id = $1`, [args.journalId]);
   const original = head.rows[0];
@@ -125,13 +133,12 @@ export async function reverseJournal(
   if (original.source_type === 'reversal') {
     throw new LedgerError('invalid_state', 'A reversal cannot itself be reversed; post a new correcting journal.');
   }
-  const already = await pool.query('SELECT 1 FROM journal WHERE reverses_journal_id = $1', [args.journalId]);
+  const already = await client.query('SELECT 1 FROM journal WHERE reverses_journal_id = $1', [args.journalId]);
   if (already.rowCount) throw new LedgerError('already_reversed', 'This journal has already been reversed.');
-
-  const lines = await pool.query<{ account_id: string; position_id: string | null; amount_cents: string }>(
+  const lines = await client.query<{ account_id: string; position_id: string | null; amount_cents: string }>(
     'SELECT account_id, position_id, amount_cents::text FROM journal_line WHERE journal_id = $1', [args.journalId]);
 
-  const [id] = await postJournals(pool, {
+  const [id] = await insertJournals(client, {
     actor: args.actor,
     preparedBy: args.preparedBy,
     approvedBy: args.approvedBy,

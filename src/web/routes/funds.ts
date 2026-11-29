@@ -1,0 +1,345 @@
+import { Hono } from 'hono';
+import { html } from 'hono/html';
+import { issueCallNotices } from '../../documents/call-notice.js';
+import { issueCapitalStatements } from '../../documents/capital-statement.js';
+import { issueDistributionNotices } from '../../documents/distribution-notice.js';
+import { sha256 } from '../../documents/store.js';
+import { postCapitalCall } from '../../engines/post-call.js';
+import {
+  approveDistributionPayment, postDistribution, rejectDistributionPayment, requestDistributionPayment,
+} from '../../engines/post-distribution.js';
+import { approveReceipts, recordReceipts, rejectReceipts } from '../../engines/receipts.js';
+import {
+  approve, cancel, CALL_PURPOSES, createDraft, DISTRIBUTION_PURPOSES, sendBack, submitForApproval,
+  type ComponentInput, type EventType, type Purpose,
+} from '../../events/fund-events.js';
+import { commitmentBalances } from '../../ledger/balances.js';
+import { au, auTime, aud, badge, dollarsField, layout, postButton, rejectForm, table, UserError, type Env } from '../ui.js';
+
+export const fundRoutes = new Hono<Env>();
+const str = (v: unknown) => String(v ?? '').trim();
+const label = (s: string) => s.replace(/_/g, ' ').replace(/^./, (x) => x.toUpperCase());
+
+// --- Funds --------------------------------------------------------------------------------------------
+fundRoutes.get('/funds', async (c) => {
+  const { rows } = await c.get('deps').pool.query<{ id: string; name: string; client: string; vintage: number | null; is_test: boolean; vehicles: string; committed: string }>(
+    `SELECT f.id, f.name, cl.name AS client, f.vintage, f.is_test,
+            (SELECT string_agg(code, ', ' ORDER BY code) FROM vehicle WHERE fund_id = f.id) AS vehicles,
+            (SELECT coalesce(sum(amount_cents), 0)::text FROM commitment WHERE fund_id = f.id AND status = 'active') AS committed
+     FROM fund f JOIN client cl ON cl.id = f.client_id ORDER BY f.name`);
+  return c.html(layout(c.get('user'), 'Funds', html`<p><a href="/registry/new/fund">New fund</a> (through the registry)</p>
+    ${table(['Fund', 'Client', 'Vintage', 'Vehicles', 'Committed'], rows.map((f) => html`<tr><td><a href="/funds/${f.id}">${f.name}</a> ${f.is_test ? badge('test') : ''}</td>
+      <td>${f.client}</td><td>${f.vintage ?? ''}</td><td>${f.vehicles ?? ''}</td><td class="num">${aud(f.committed)}</td></tr>`))}`));
+});
+
+fundRoutes.get('/funds/:id', async (c) => {
+  const { pool } = c.get('deps');
+  const fundId = c.req.param('id');
+  const fund = (await pool.query<{ name: string; client: string }>('SELECT f.name, cl.name AS client FROM fund f JOIN client cl ON cl.id = f.client_id WHERE f.id = $1', [fundId])).rows[0];
+  if (!fund) return c.notFound();
+  const vehicles = (await pool.query<{ id: string; code: string; name: string; bank: string | null; period: string | null; status: string | null }>(
+    `SELECT v.id, v.code, v.name, v.bank_account_number AS bank,
+            (SELECT to_char(start_date, 'DD/MM/YYYY') || ' – ' || to_char(end_date, 'DD/MM/YYYY') FROM period p WHERE p.vehicle_id = v.id AND p.status <> 'locked' ORDER BY start_date LIMIT 1) AS period,
+            (SELECT status FROM period p WHERE p.vehicle_id = v.id AND p.status <> 'locked' ORDER BY start_date LIMIT 1) AS status
+     FROM vehicle v WHERE v.fund_id = $1 ORDER BY v.code`, [fundId])).rows;
+  const commitments = (await pool.query<{ id: string; legal_name: string; close_date: string; status: string }>(
+    `SELECT c.id, ie.legal_name, to_char(c.close_date, 'YYYY-MM-DD') AS close_date, c.status
+     FROM commitment c JOIN investor_entity ie ON ie.id = c.investor_entity_id WHERE c.fund_id = $1 ORDER BY ie.legal_name`, [fundId])).rows;
+  const bal = new Map((await commitmentBalances(pool, fundId)).map((b) => [b.commitmentId, b]));
+  const events = (await pool.query<{ id: string; event_type: string; event_date: string; description: string | null; status: string; total: string }>(
+    `SELECT fe.id, fe.event_type, to_char(fe.event_date, 'YYYY-MM-DD') AS event_date, fe.description, fe.status,
+            (SELECT coalesce(sum(a.amount_cents), 0)::text FROM event_component ec JOIN event_component_amount a ON a.component_id = ec.id WHERE ec.fund_event_id = fe.id) AS total
+     FROM fund_event fe WHERE fe.fund_id = $1 ORDER BY fe.event_date DESC, fe.created_at DESC`, [fundId])).rows;
+  const periodEnds = (await pool.query<{ end_date: string; locked: number; vehicles: number; issued: number }>(
+    `SELECT to_char(p.end_date, 'YYYY-MM-DD') AS end_date, count(*) FILTER (WHERE p.status = 'locked')::int AS locked,
+            (SELECT count(*)::int FROM vehicle WHERE fund_id = $1) AS vehicles,
+            (SELECT count(*)::int FROM document d JOIN commitment cm ON cm.id = d.commitment_id
+              WHERE cm.fund_id = $1 AND d.document_type = 'capital_statement' AND d.period_end = p.end_date) AS issued
+     FROM period p JOIN vehicle v ON v.id = p.vehicle_id WHERE v.fund_id = $1 GROUP BY p.end_date ORDER BY p.end_date DESC`, [fundId])).rows;
+
+  let totals = { commit: 0n, contributed: 0n, undrawn: 0n };
+  const commitmentRows = commitments.map((cm) => {
+    const b = bal.get(cm.id);
+    if (b && cm.status === 'active') totals = { commit: totals.commit + b.commitmentCents, contributed: totals.contributed + b.contributedCents, undrawn: totals.undrawn + b.undrawnCents };
+    return html`<tr><td>${cm.legal_name}</td><td>${au(cm.close_date)}</td><td>${badge(cm.status)}</td>
+      <td class="num">${b ? aud(b.commitmentCents) : ''}</td><td class="num">${b ? aud(b.contributedCents) : ''}</td><td class="num">${b ? aud(b.undrawnCents) : ''}</td></tr>`;
+  });
+  if (commitments.length) commitmentRows.push(html`<tr class="total"><td>Total (active)</td><td></td><td></td><td class="num">${aud(totals.commit)}</td><td class="num">${aud(totals.contributed)}</td><td class="num">${aud(totals.undrawn)}</td></tr>`);
+
+  return c.html(layout(c.get('user'), fund.name, html`
+    <p class="muted">Client: ${fund.client}</p>
+    <h2>Vehicles</h2>
+    ${table(['Vehicle', 'Name', 'Current period', 'Status', 'Bank account'], vehicles.map((v) => html`<tr><td><a href="/vehicles/${v.id}">${v.code}</a></td><td>${v.name}</td>
+      <td>${v.period ?? html`<span class="muted">none open</span>`}</td><td>${v.status ? badge(v.status) : ''}</td><td>${v.bank ? `ending ${v.bank.slice(-3)}` : html`<span class="muted">none</span>`}</td></tr>`))}
+    <h2>Commitments</h2>
+    <p><a href="/registry/new/commitment?fund=${fundId}">New commitment</a> (through the registry)</p>
+    ${table(['Investor entity', 'Close date', 'Status', 'Commitment', 'Contributed', 'Undrawn'], commitmentRows)}
+    <h2>Capital calls and distributions</h2>
+    <p><a href="/funds/${fundId}/events/new?type=capital_call">New capital call</a> · <a href="/funds/${fundId}/events/new?type=distribution">New distribution</a></p>
+    ${table(['Date', 'Type', 'Description', 'Status', 'Total'], events.map((e) => html`<tr><td>${au(e.event_date)}</td><td>${label(e.event_type)}</td>
+      <td><a href="/events/${e.id}">${e.description || '(no description)'}</a></td><td>${badge(e.status)}</td><td class="num">${aud(e.total)}</td></tr>`))}
+    <h2>Capital statements</h2>
+    ${table(['Period end', 'Vehicles locked', 'Statements', ''], periodEnds.map((p) => html`<tr><td>${au(p.end_date)}</td><td>${p.locked} of ${p.vehicles}</td>
+      <td>${p.issued ? html`<a href="/funds/${fundId}/documents?type=capital_statement&period=${p.end_date}">${p.issued} issued</a>` : html`<span class="muted">not issued</span>`}</td>
+      <td>${!p.issued && p.locked === p.vehicles ? postButton(`/funds/${fundId}/statements?period=${p.end_date}`, 'Issue capital statements', { tone: 'primary', confirm: 'Issue statements? Issued documents cannot be changed.' })
+        : p.issued ? '' : html`<span class="muted">Close and lock every vehicle first</span>`}</td></tr>`))}
+    <p><a href="/funds/${fundId}/documents">All issued documents</a></p>`));
+});
+
+fundRoutes.post('/funds/:id/statements', async (c) => {
+  const { pool, store } = c.get('deps');
+  await issueCapitalStatements(pool, { actor: c.get('user').id, fundId: c.req.param('id'), periodEnd: str(c.req.query('period')), store });
+  return c.redirect(`/funds/${c.req.param('id')}`);
+});
+
+// --- Fund events --------------------------------------------------------------------------------------
+fundRoutes.get('/funds/:id/events/new', async (c) => {
+  const { pool } = c.get('deps');
+  const fundId = c.req.param('id');
+  const type = (c.req.query('type') === 'distribution' ? 'distribution' : 'capital_call') as EventType;
+  const vehicles = (await pool.query<{ id: string; code: string; name: string }>('SELECT id, code, name FROM vehicle WHERE fund_id = $1 ORDER BY code', [fundId])).rows;
+  const purposes: readonly Purpose[] = type === 'capital_call' ? CALL_PURPOSES : DISTRIBUTION_PURPOSES.filter((p) => p !== 'carried_interest');
+  const title = type === 'capital_call' ? 'New capital call' : 'New distribution';
+  return c.html(layout(c.get('user'), title, html`
+    <form method="post" action="/funds/${fundId}/events" class="stack card">
+      <input type="hidden" name="type" value="${type}">
+      <label>${type === 'capital_call' ? 'Call date' : 'Distribution date'}</label><input type="date" name="eventDate" required>
+      ${type === 'capital_call' ? html`<label>Due date</label><input type="date" name="dueDate">` : ''}
+      <label>Description</label><input name="description" size="50" placeholder="${type === 'capital_call' ? 'Call 1 — first investments and fees' : 'Distribution 1'}">
+      <label>Amounts by vehicle (AUD). The GP decides the split; every active commitment shares in each vehicle pro rata.</label>
+      <table><thead><tr><th>Vehicle</th>${purposes.map((p) => html`<th class="num">${label(p)}</th>`)}${type === 'distribution' ? html`<th class="num">of which recallable</th>` : ''}</tr></thead>
+      <tbody>${vehicles.map((v) => html`<tr><td>${v.code} — ${v.name}</td>
+        ${purposes.map((p) => html`<td class="num"><input class="num" name="${v.id}:${p}"></td>`)}
+        ${type === 'distribution' ? html`<td class="num"><input class="num" name="${v.id}:recallable"></td>` : ''}</tr>`)}</tbody></table>
+      ${type === 'distribution' ? html`<p class="muted">Recallable is part of the return of capital. Carried interest needs the waterfall (Milestone 2) and is not offered.</p>` : ''}
+      <p><button class="primary">Save draft</button> <a href="/funds/${fundId}">Cancel</a></p>
+    </form>`));
+});
+
+fundRoutes.post('/funds/:id/events', async (c) => {
+  const { pool } = c.get('deps');
+  const fundId = c.req.param('id');
+  const b = await c.req.parseBody();
+  const type = (str(b.type) === 'distribution' ? 'distribution' : 'capital_call') as EventType;
+  const purposes: readonly Purpose[] = type === 'capital_call' ? CALL_PURPOSES : DISTRIBUTION_PURPOSES;
+  const vehicles = (await pool.query<{ id: string; code: string }>('SELECT id, code FROM vehicle WHERE fund_id = $1 ORDER BY code', [fundId])).rows;
+  const components: ComponentInput[] = [];
+  for (const v of vehicles) {
+    const recallable = dollarsField(b[`${v.id}:recallable`], `${v.code} recallable`);
+    const amounts = purposes.map((p) => ({ purpose: p, amountCents: dollarsField(b[`${v.id}:${p}`], `${v.code} ${label(p)}`) }))
+      .filter((a) => a.amountCents !== 0n)
+      .map((a) => (a.purpose === 'return_of_capital' && recallable ? { ...a, recallableCents: recallable } : a));
+    if (recallable && !amounts.some((a) => a.purpose === 'return_of_capital')) throw new UserError(`${v.code}: recallable needs a return of capital amount.`);
+    if (amounts.length) components.push({ vehicleId: v.id, amounts });
+  }
+  const eventId = await createDraft(pool, {
+    actor: c.get('user').id, fundId, eventType: type, eventDate: str(b.eventDate),
+    ...(str(b.dueDate) ? { dueDate: str(b.dueDate) } : {}), ...(str(b.description) ? { description: str(b.description) } : {}), components,
+  });
+  return c.redirect(`/events/${eventId}`);
+});
+
+fundRoutes.get('/events/:id', async (c) => {
+  const { pool } = c.get('deps');
+  const me = c.get('user');
+  const id = c.req.param('id');
+  const e = (await pool.query<{
+    fund_id: string; fund: string; event_type: EventType; event_date: string; due_date: string | null; description: string | null; status: string;
+    prepared_by: string; preparer: string; approver: string | null; approved_at: Date | null;
+  }>(`SELECT fe.fund_id, f.name AS fund, fe.event_type, to_char(fe.event_date, 'YYYY-MM-DD') AS event_date, to_char(fe.due_date, 'YYYY-MM-DD') AS due_date,
+             fe.description, fe.status, fe.prepared_by, p.name AS preparer, a.name AS approver, fe.approved_at
+      FROM fund_event fe JOIN fund f ON f.id = fe.fund_id JOIN app_user p ON p.id = fe.prepared_by LEFT JOIN app_user a ON a.id = fe.approved_by
+      WHERE fe.id = $1`, [id])).rows[0];
+  if (!e) return c.notFound();
+  const isCall = e.event_type === 'capital_call';
+  const amounts = (await pool.query<{ code: string; purpose: string; amount: string; recallable: string }>(
+    `SELECT v.code, a.purpose, a.amount_cents::text AS amount, a.recallable_cents::text AS recallable
+     FROM event_component ec JOIN vehicle v ON v.id = ec.vehicle_id JOIN event_component_amount a ON a.component_id = ec.id
+     WHERE ec.fund_event_id = $1 ORDER BY v.code, a.purpose`, [id])).rows;
+  const lines = (await pool.query<{
+    line_id: string; legal_name: string; code: string; amount: string; rounding: boolean; purposes: Array<{ purpose: string; amount: string; rounding: boolean }> | null; received: string | null; outstanding: string | null;
+  }>(`SELECT il.id AS line_id, ie.legal_name, v.code, il.amount_cents::text AS amount, il.is_rounding_adjustment AS rounding,
+             (SELECT json_agg(json_build_object('purpose', purpose, 'amount', amount_cents::text, 'rounding', is_rounding_adjustment) ORDER BY purpose)
+                FROM investor_line_amount WHERE investor_line_id = il.id) AS purposes,
+             r.received_cents::text AS received, r.outstanding_cents::text AS outstanding
+      FROM event_component ec JOIN investor_line il ON il.component_id = ec.id JOIN position po ON po.id = il.position_id
+      JOIN commitment cm ON cm.id = po.commitment_id JOIN investor_entity ie ON ie.id = cm.investor_entity_id JOIN vehicle v ON v.id = ec.vehicle_id
+      LEFT JOIN v_call_line_receipts r ON r.investor_line_id = il.id
+      WHERE ec.fund_event_id = $1 ORDER BY v.code, ie.legal_name`, [id])).rows;
+  const docs = (await pool.query<{ id: string; legal_name: string; issued_at: Date }>(
+    `SELECT d.id, ie.legal_name, d.issued_at FROM document d JOIN commitment cm ON cm.id = d.commitment_id
+     JOIN investor_entity ie ON ie.id = cm.investor_entity_id WHERE d.fund_event_id = $1 ORDER BY ie.legal_name`, [id])).rows;
+  const payments = isCall ? [] : (await pool.query<{ id: string; payment_date: string; status: string; requested_by: string; requester: string; decider: string | null; rejection_reason: string | null }>(
+    `SELECT pb.id, to_char(pb.payment_date, 'YYYY-MM-DD') AS payment_date, pb.status, pb.requested_by, r.name AS requester, d.name AS decider, pb.rejection_reason
+     FROM payment_batch pb JOIN app_user r ON r.id = pb.requested_by LEFT JOIN app_user d ON d.id = pb.decided_by
+     WHERE pb.fund_event_id = $1 ORDER BY pb.requested_at`, [id])).rows;
+  const receiptBatches = isCall ? (await pool.query<{ id: string; status: string; total: string; preparer: string; prepared_at: Date }>(
+    `SELECT b.id, b.status, sum(r.amount_cents)::text AS total, u.name AS preparer, b.prepared_at
+     FROM receipt_batch b JOIN call_receipt r ON r.batch_id = b.id JOIN investor_line il ON il.id = r.investor_line_id
+     JOIN event_component ec ON ec.id = il.component_id JOIN app_user u ON u.id = b.prepared_by
+     WHERE ec.fund_event_id = $1 GROUP BY b.id, u.name ORDER BY b.prepared_at`, [id])).rows : [];
+
+  const iPrepared = e.prepared_by === me.id;
+  const actions = {
+    draft: html`${postButton(`/events/${id}/submit`, 'Submit for approval', { tone: 'primary' })}
+      ${postButton(`/events/${id}/cancel`, 'Cancel', { tone: 'danger', confirm: 'Cancel this event?' })}`,
+    pending_approval: iPrepared ? html`<span class="muted">Waiting for another person to approve.</span>`
+      : html`${postButton(`/events/${id}/approve`, 'Approve', { tone: 'primary' })}${postButton(`/events/${id}/send-back`, 'Send back to draft')}`,
+    approved: html`${postButton(`/events/${id}/post`, isCall ? 'Post the call (generate investor lines and journals)' : 'Post the distribution (generate investor lines and journals)', { tone: 'primary' })}
+      ${postButton(`/events/${id}/cancel`, 'Cancel', { tone: 'danger', confirm: 'Cancel this event?' })}`,
+    posted: docs.length ? html`<span class="muted">Posted. Notices issued.</span>`
+      : postButton(`/events/${id}/notices`, isCall ? 'Issue call notices' : 'Issue distribution notices', { tone: 'primary', confirm: 'Issue notices? Issued documents cannot be changed.' }),
+    cancelled: html`<span class="muted">Cancelled.</span>`,
+  }[e.status as 'draft'];
+
+  const outstanding = lines.filter((l) => l.outstanding && BigInt(l.outstanding) > 0n);
+  const totalLines = lines.reduce((s, l) => s + BigInt(l.amount), 0n);
+  return c.html(layout(me, `${isCall ? 'Capital call' : 'Distribution'}: ${e.description || au(e.event_date)}`, html`
+    <p><a href="/funds/${e.fund_id}">${e.fund}</a> · ${badge(e.status)} · Date ${au(e.event_date)}${e.due_date ? ` · Due ${au(e.due_date)}` : ''}
+      · Prepared by ${e.preparer}${e.approver ? ` · Approved by ${e.approver} ${auTime(e.approved_at)}` : ''}</p>
+    <div class="actions">${actions}</div>
+    <h2>Amounts by vehicle</h2>
+    ${table(['Vehicle', 'Purpose', 'Amount', ...(isCall ? [] : ['Of which recallable'])], amounts.map((a) => html`<tr><td>${a.code}</td><td>${label(a.purpose)}</td>
+      <td class="num">${aud(a.amount)}</td>${isCall ? '' : html`<td class="num">${BigInt(a.recallable) ? aud(a.recallable) : ''}</td>`}</tr>`))}
+    <h2>Investor lines</h2>
+    ${lines.length ? table(['Vehicle', 'Investor', 'By purpose', 'Amount', ...(isCall ? ['Received', 'Outstanding'] : [])], [
+      ...lines.map((l) => html`<tr><td>${l.code}</td><td>${l.legal_name}${l.rounding ? html` ${badge('rounding')}` : ''}</td>
+        <td class="muted">${(l.purposes ?? []).map((p, i) => html`${i ? '; ' : ''}${label(p.purpose)} ${aud(p.amount)}${p.rounding ? ' (rounding)' : ''}`)}</td><td class="num">${aud(l.amount)}</td>
+        ${isCall ? html`<td class="num">${aud(l.received)}</td><td class="num">${aud(l.outstanding)}</td>` : ''}</tr>`),
+      html`<tr class="total"><td>Total</td><td></td><td></td><td class="num">${aud(totalLines)}</td>${isCall ? html`<td></td><td></td>` : ''}</tr>`])
+      : html`<p class="muted">Investor lines are generated when the event is posted.</p>`}
+    ${isCall && e.status === 'posted' ? html`
+      <h2>Receipts</h2>
+      ${table(['Batch', 'Status', 'Total', 'Prepared by', 'When'], receiptBatches.map((r) => html`<tr><td><a href="/receipts/${r.id}">View</a></td><td>${badge(r.status)}</td>
+        <td class="num">${aud(r.total)}</td><td>${r.preparer}</td><td>${auTime(r.prepared_at)}</td></tr>`), 'No receipts recorded yet.')}
+      ${outstanding.length ? html`<form method="post" action="/events/${id}/receipts" class="stack card">
+        <strong>Record money received</strong> <span class="muted">(pre-filled with what is outstanding; clear a row to skip it)</span>
+        <label>Date received</label><input type="date" name="receivedDate" required>
+        <table><thead><tr><th>Vehicle</th><th>Investor</th><th class="num">Outstanding</th><th class="num">Received</th></tr></thead><tbody>
+        ${outstanding.map((l) => html`<tr><td>${l.code}</td><td>${l.legal_name}</td><td class="num">${aud(l.outstanding)}</td>
+          <td class="num"><input class="num" name="line:${l.line_id}" value="${aud(l.outstanding).replace('$', '')}"></td></tr>`)}</tbody></table>
+        <p><button class="primary">Submit receipts for approval</button></p></form>` : ''}` : ''}
+    ${!isCall && e.status === 'posted' ? html`
+      <h2>Payment</h2>
+      ${table(['Pay on', 'Status', 'Requested by', 'Decided by', ''], payments.map((p) => html`<tr><td>${au(p.payment_date)}</td><td>${badge(p.status)}${p.rejection_reason ? html`<br><span class="muted">${p.rejection_reason}</span>` : ''}</td>
+        <td>${p.requester}</td><td>${p.decider ?? ''}</td>
+        <td>${p.status === 'requested' && p.requested_by !== me.id ? html`<div class="actions">${postButton(`/payments/${p.id}/approve`, 'Approve payment', { tone: 'primary', confirm: 'Approve and record this payment?' })}${rejectForm(`/payments/${p.id}/reject`)}</div>` : ''}</td></tr>`), 'No payment requested yet.')}
+      ${payments.some((p) => p.status !== 'rejected') ? '' : html`<form method="post" action="/events/${id}/payment" class="inline card">
+        <label>Payment date <input type="date" name="paymentDate" required></label><button class="primary">Request payment</button>
+        <span class="muted">Approval is refused unless every payee's bank details are verified.</span></form>`}` : ''}
+    <h2>Notices</h2>
+    ${table(['Investor', 'Issued', ''], docs.map((d) => html`<tr><td>${d.legal_name}</td><td>${auTime(d.issued_at)}</td><td><a href="/documents/${d.id}">PDF</a></td></tr>`), 'No notices issued.')}`));
+});
+
+const eventAction = (path: string, fn: (pool: Env['Variables']['deps']['pool'], actor: string, eventId: string) => Promise<unknown>) =>
+  fundRoutes.post(`/events/:id/${path}`, async (c) => {
+    await fn(c.get('deps').pool, c.get('user').id, c.req.param('id'));
+    return c.redirect(`/events/${c.req.param('id')}`);
+  });
+eventAction('submit', (pool, actor, eventId) => submitForApproval(pool, { actor, eventId }));
+eventAction('approve', (pool, actor, eventId) => approve(pool, { actor, eventId }));
+eventAction('send-back', (pool, actor, eventId) => sendBack(pool, { actor, eventId }));
+eventAction('cancel', (pool, actor, eventId) => cancel(pool, { actor, eventId }));
+eventAction('post', async (pool, actor, eventId) => {
+  const t = (await pool.query<{ event_type: string }>('SELECT event_type FROM fund_event WHERE id = $1', [eventId])).rows[0];
+  return t?.event_type === 'distribution' ? postDistribution(pool, { actor, eventId }) : postCapitalCall(pool, { actor, eventId });
+});
+
+fundRoutes.post('/events/:id/notices', async (c) => {
+  const { pool, store } = c.get('deps');
+  const eventId = c.req.param('id');
+  const t = (await pool.query<{ event_type: string }>('SELECT event_type FROM fund_event WHERE id = $1', [eventId])).rows[0];
+  const args = { actor: c.get('user').id, eventId, store };
+  await (t?.event_type === 'distribution' ? issueDistributionNotices(pool, args) : issueCallNotices(pool, args));
+  return c.redirect(`/events/${eventId}`);
+});
+
+// --- Receipts -----------------------------------------------------------------------------------------
+fundRoutes.post('/events/:id/receipts', async (c) => {
+  const b = await c.req.parseBody();
+  const receivedDate = str(b.receivedDate);
+  const receipts = Object.entries(b).filter(([k]) => k.startsWith('line:'))
+    .map(([k, v]) => ({ investorLineId: k.slice(5), amountCents: dollarsField(v, 'Received'), receivedDate }))
+    .filter((r) => r.amountCents !== 0n);
+  if (!receipts.length) throw new UserError('Enter at least one amount received.');
+  const batchId = await recordReceipts(c.get('deps').pool, { actor: c.get('user').id, receipts });
+  return c.redirect(`/receipts/${batchId}`);
+});
+
+fundRoutes.get('/receipts/:id', async (c) => {
+  const { pool } = c.get('deps');
+  const me = c.get('user');
+  const id = c.req.param('id');
+  const b = (await pool.query<{ status: string; prepared_by: string; preparer: string; decider: string | null; rejection_reason: string | null }>(
+    `SELECT b.status, b.prepared_by, p.name AS preparer, d.name AS decider, b.rejection_reason
+     FROM receipt_batch b JOIN app_user p ON p.id = b.prepared_by LEFT JOIN app_user d ON d.id = b.decided_by WHERE b.id = $1`, [id])).rows[0];
+  if (!b) return c.notFound();
+  const rows = (await pool.query<{ event_id: string; legal_name: string; code: string; amount: string; received_date: string }>(
+    `SELECT ec.fund_event_id AS event_id, ie.legal_name, v.code, r.amount_cents::text AS amount, to_char(r.received_date, 'YYYY-MM-DD') AS received_date
+     FROM call_receipt r JOIN investor_line il ON il.id = r.investor_line_id JOIN event_component ec ON ec.id = il.component_id
+     JOIN vehicle v ON v.id = ec.vehicle_id JOIN position po ON po.id = il.position_id JOIN commitment cm ON cm.id = po.commitment_id
+     JOIN investor_entity ie ON ie.id = cm.investor_entity_id WHERE r.batch_id = $1 ORDER BY v.code, ie.legal_name`, [id])).rows;
+  const total = rows.reduce((s, r) => s + BigInt(r.amount), 0n);
+  return c.html(layout(me, 'Call receipts', html`
+    <p>${badge(b.status)} · Prepared by ${b.preparer}${b.decider ? ` · Decided by ${b.decider}` : ''}${rows[0] ? html` · <a href="/events/${rows[0].event_id}">Back to the call</a>` : ''}</p>
+    ${b.rejection_reason ? html`<div class="warn">Rejected: ${b.rejection_reason}</div>` : ''}
+    ${table(['Vehicle', 'Investor', 'Received on', 'Amount'], [...rows.map((r) => html`<tr><td>${r.code}</td><td>${r.legal_name}</td><td>${au(r.received_date)}</td><td class="num">${aud(r.amount)}</td></tr>`),
+      html`<tr class="total"><td>Total</td><td></td><td></td><td class="num">${aud(total)}</td></tr>`])}
+    <p class="muted">Approving posts Dr Cash at bank / Cr Capital call receivable for each vehicle.</p>
+    ${b.status === 'requested' ? (b.prepared_by === me.id ? html`<p class="muted">Waiting for another person to approve.</p>`
+      : html`<div class="actions">${postButton(`/receipts/${id}/approve`, 'Approve and post', { tone: 'primary' })}${rejectForm(`/receipts/${id}/reject`)}</div>`) : ''}`));
+});
+
+fundRoutes.post('/receipts/:id/approve', async (c) => {
+  await approveReceipts(c.get('deps').pool, { actor: c.get('user').id, batchId: c.req.param('id') });
+  return c.redirect(`/receipts/${c.req.param('id')}`);
+});
+fundRoutes.post('/receipts/:id/reject', async (c) => {
+  const b = await c.req.parseBody();
+  await rejectReceipts(c.get('deps').pool, { actor: c.get('user').id, batchId: c.req.param('id'), reason: str(b.reason) });
+  return c.redirect(`/receipts/${c.req.param('id')}`);
+});
+
+// --- Distribution payments ----------------------------------------------------------------------------
+fundRoutes.post('/events/:id/payment', async (c) => {
+  const b = await c.req.parseBody();
+  await requestDistributionPayment(c.get('deps').pool, { actor: c.get('user').id, eventId: c.req.param('id'), paymentDate: str(b.paymentDate) });
+  return c.redirect(`/events/${c.req.param('id')}`);
+});
+const paymentEvent = async (c: { get: (k: 'deps') => Env['Variables']['deps'] }, id: string) =>
+  (await c.get('deps').pool.query<{ fund_event_id: string }>('SELECT fund_event_id FROM payment_batch WHERE id = $1', [id])).rows[0]?.fund_event_id;
+fundRoutes.post('/payments/:id/approve', async (c) => {
+  await approveDistributionPayment(c.get('deps').pool, { actor: c.get('user').id, paymentId: c.req.param('id') });
+  return c.redirect(`/events/${await paymentEvent(c, c.req.param('id'))}`);
+});
+fundRoutes.post('/payments/:id/reject', async (c) => {
+  const b = await c.req.parseBody();
+  await rejectDistributionPayment(c.get('deps').pool, { actor: c.get('user').id, paymentId: c.req.param('id'), reason: str(b.reason) });
+  return c.redirect(`/events/${await paymentEvent(c, c.req.param('id'))}`);
+});
+
+// --- Documents ----------------------------------------------------------------------------------------
+fundRoutes.get('/funds/:id/documents', async (c) => {
+  const fundId = c.req.param('id');
+  const type = c.req.query('type');
+  const period = c.req.query('period');
+  const { rows } = await c.get('deps').pool.query<{ id: string; document_type: string; legal_name: string; period_end: string | null; event: string | null; issued_at: Date; issuer: string }>(
+    `SELECT d.id, d.document_type, ie.legal_name, to_char(d.period_end, 'YYYY-MM-DD') AS period_end, fe.description AS event, d.issued_at, u.name AS issuer
+     FROM document d JOIN commitment cm ON cm.id = d.commitment_id JOIN investor_entity ie ON ie.id = cm.investor_entity_id
+     JOIN app_user u ON u.id = d.issued_by LEFT JOIN fund_event fe ON fe.id = d.fund_event_id
+     WHERE cm.fund_id = $1 AND ($2::text IS NULL OR d.document_type = $2) AND ($3::date IS NULL OR d.period_end = $3)
+     ORDER BY d.issued_at DESC, ie.legal_name`, [fundId, type ?? null, period ?? null]);
+  return c.html(layout(c.get('user'), 'Issued documents', html`<p><a href="/funds/${fundId}">Back to fund</a></p>
+    ${table(['Type', 'Investor', 'For', 'Issued', 'By', ''], rows.map((d) => html`<tr><td>${label(d.document_type)}</td><td>${d.legal_name}</td>
+      <td>${d.period_end ? au(d.period_end) : d.event ?? ''}</td><td>${auTime(d.issued_at)}</td><td>${d.issuer}</td><td><a href="/documents/${d.id}">PDF</a></td></tr>`))}`));
+});
+
+fundRoutes.get('/documents/:id', async (c) => {
+  const { pool, store } = c.get('deps');
+  const d = (await pool.query<{ storage_key: string; sha256: string }>('SELECT storage_key, sha256 FROM document WHERE id = $1', [c.req.param('id')])).rows[0];
+  if (!d) return c.notFound();
+  const bytes = await store.get(d.storage_key);
+  // Issued documents are immutable: refuse to serve a file that no longer matches the hash recorded at issue.
+  if (sha256(bytes) !== d.sha256) throw new UserError('This document file does not match the fingerprint recorded when it was issued. It has not been served; please investigate.');
+  return c.body(new Uint8Array(bytes), 200, { 'Content-Type': 'application/pdf', 'Content-Disposition': `inline; filename="${d.storage_key.split('/').pop()}"` });
+});
