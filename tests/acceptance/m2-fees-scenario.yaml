@@ -1,0 +1,65 @@
+# Milestone 2, part 1 acceptance scenario: management fees. DRAFT for Ben's review (30 Nov 2026).
+# Test data only. Amounts in cents. Builds on the Milestone 1 fund (Test Fund I, investors A–E).
+# Every investor pays the same rate; fee discounts are paid by the manager outside the fund (Ben, 30 Nov 2026).
+# The fee run books the fee as owed to the manager; it does not call it. The manager is paid from vehicle cash,
+# however that cash was funded (a call that included fees, investment proceeds, ...) (Ben, 30 Nov 2026).
+fund:
+  name: Test Fund I
+  first_close: 2026-10-01
+  commitments: { A: 1200000000, B: 2500000000, C: 2000000000, D: 1500000000, E: 800000000 }   # total 8000000000
+  fee_terms:
+    rate_investment_period_ppm: 20000        # 2.00% a year
+    rate_post_investment_period_ppm: 20000   # same rate by default; changeable
+    investment_period_end: 2027-03-31        # short, so the scenario reaches the invested capital basis
+    default_fee_vehicle: LP
+    ritc_rate_percent: 75
+    offset_percent: { transaction: 100, monitoring: 50, director: 100, break: 100, other: 100 }   # monitoring at 50% to test a per-type rate
+
+# Activity between fee runs (as in Milestone 1, without the typed-in fee):
+activity:
+  - { date: 2026-12-01, call: { LP: { investment: 480000000 }, TA: { investment: 333333333 }, TB: { expenses: 100000000 } } }
+  - { date: 2026-12-10, sale_at_cost: { TA: 100000000 } }
+  - { date: 2026-12-10, distribution: { TA: { return_of_capital: 100000000 } } }
+  - { date: 2027-03-15, write_off_at_cost: { TA: 33333333 } }   # a write-off counts as a disposal
+
+# Fees received by the manager from portfolio companies (recorded with maker-checker):
+offsettable_fees:
+  - { date: 2026-12-15, company: Example Co One, vehicle: TA, type: transaction, received: 5000000 }   # offset 50,000.00 (100%)
+  - { date: 2026-12-15, company: Example Co Two, vehicle: LP, type: monitoring,  received: 2000000 }   # offset 10,000.00 (50%)
+  - { date: 2027-03-20, company: Example Co One, vehicle: TA, type: break,       received: 3000000 }   # offset 30,000.00 (100%)
+
+fee_runs:
+  - id: q1_commitment_basis_default_vehicle
+    charge_date: 2026-10-01
+    basis: commitment                        # 80,000,000.00 x 2% / 4
+    note: nothing called for investments yet, so the whole fee goes to the default vehicle (LP)
+    expect:
+      vehicles:
+        LP: { gross_fee: 40000000, offset_applied: 0, net_fee: 40000000, gst: 4000000, ritc: 3000000, non_recoverable_gst: 1000000, owed_to_manager: 44000000, carry_forward: 0 }
+
+  - id: q2_commitment_basis_split_by_investment_capital_with_offsets
+    charge_date: 2027-01-01
+    basis: commitment
+    investment_capital_at_2026_12_31: { LP: 480000000, TA: 233333333, TB: 0 }   # TA after the 1,000,000 return of capital; TB was called for expenses only
+    expect:
+      vehicles:
+        LP: { gross_fee: 26915888, offset_applied: 1000000, net_fee: 25915888, gst: 2591589, ritc: 1943692, non_recoverable_gst: 647897, owed_to_manager: 28507477, carry_forward: 0 }
+        TA: { gross_fee: 13084112, offset_applied: 5000000, net_fee: 8084112, gst: 808411, ritc: 606308, non_recoverable_gst: 202103, owed_to_manager: 8892523, carry_forward: 0 }
+
+  - id: q3_invested_capital_basis_offset_exceeds_fee
+    charge_date: 2027-04-01
+    basis: invested_capital
+    invested_capital_at_2027_03_31: { LP: 480000000, TA: 200000000, TB: 0 }   # TA: 3,333,333.33 - 1,000,000 sold - 333,333.33 written off
+    expect:
+      vehicles:
+        LP: { gross_fee: 2400000, offset_applied: 0, net_fee: 2400000, gst: 240000, ritc: 180000, non_recoverable_gst: 60000, owed_to_manager: 2640000, carry_forward: 0 }
+        TA: { gross_fee: 1000000, offset_applied: 1000000, net_fee: 0, gst: 0, ritc: 0, non_recoverable_gst: 0, owed_to_manager: 0, carry_forward: 2000000 }
+
+controls:
+  - second_fee_run_for_same_quarter_refused
+  - fee_run_self_approval_refused
+  - fee_terms_change_outside_registry_refused
+  - manager_payment_to_unverified_bank_details_refused
+  - manager_payment_more_than_vehicle_cash_warned
+  - offsettable_fee_self_approval_refused
+  - offset_never_applied_twice
