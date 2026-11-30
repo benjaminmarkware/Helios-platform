@@ -1,0 +1,57 @@
+# Milestone 2, part 1 acceptance scenario: management fees. DRAFT for Ben's review (30 Nov 2026).
+# Test data only. Amounts in cents. Builds on the Milestone 1 fund (Test Fund I, investors A–E).
+# Every investor pays the same rate; fee discounts are paid by the manager outside the fund (Ben, 30 Nov 2026).
+fund:
+  name: Test Fund I
+  first_close: 2026-10-01
+  commitments: { A: 1200000000, B: 2500000000, C: 2000000000, D: 1500000000, E: 800000000 }   # total 8000000000
+  fee_terms:
+    rate_investment_period_ppm: 20000        # 2.00% a year
+    rate_post_investment_period_ppm: 20000   # same rate by default; changeable
+    investment_period_end: 2027-03-31        # short, so the scenario reaches the invested capital basis
+    default_fee_vehicle: LP
+    ritc_rate_percent: 75
+
+# Activity between fee runs (as in Milestone 1, without the typed-in fee):
+activity:
+  - { date: 2026-12-01, call: { LP: { investment: 480000000 }, TA: { investment: 333333333 }, TB: { expenses: 100000000 } } }
+  - { date: 2026-12-10, sale_at_cost: { TA: 100000000 } }
+  - { date: 2026-12-10, distribution: { TA: { return_of_capital: 100000000 } } }
+  - { date: 2027-03-15, write_off_at_cost: { TA: 33333333 } }   # a write-off counts as a disposal
+
+fee_runs:
+  - id: q1_commitment_basis_default_vehicle
+    charge_date: 2026-10-01
+    basis: commitment                        # 80,000,000.00 x 2% / 4
+    note: nothing called for investments yet, so the whole fee goes to the default vehicle (LP)
+    expect:
+      vehicles:
+        LP: { fee: 40000000, gst: 4000000, ritc: 3000000, non_recoverable_gst: 1000000, called: 44000000 }
+      called_by_investor: { A: 6600000, B: 13750000, C: 11000000, D: 8250000, E: 4400000, total: 44000000 }
+
+  - id: q2_commitment_basis_split_by_investment_capital
+    charge_date: 2027-01-01
+    basis: commitment
+    investment_capital_at_2026_12_31: { LP: 480000000, TA: 233333333, TB: 0 }   # TA after the 1,000,000 return of capital; TB was called for expenses only
+    expect:
+      vehicles:
+        LP: { fee: 26915888, gst: 2691589, ritc: 2018692, non_recoverable_gst: 672897, called: 29607477 }
+        TA: { fee: 13084112, gst: 1308411, ritc: 981308, non_recoverable_gst: 327103, called: 14392523 }
+      called_by_investor: { A: 6600000, B: 13750000, C: 11000000, D: 8250000, E: 4400000, total: 44000000 }
+      rounding: one cent on Investor B in each vehicle's call lines (flagged)
+
+  - id: q3_invested_capital_basis
+    charge_date: 2027-04-01
+    basis: invested_capital
+    invested_capital_at_2027_03_31: { LP: 480000000, TA: 200000000, TB: 0 }   # TA: 3,333,333.33 - 1,000,000 sold - 333,333.33 written off
+    expect:
+      vehicles:
+        LP: { fee: 2400000, gst: 240000, ritc: 180000, non_recoverable_gst: 60000, called: 2640000 }
+        TA: { fee: 1000000, gst: 100000, ritc: 75000, non_recoverable_gst: 25000, called: 1100000 }
+      called_by_investor: { A: 561000, B: 1168750, C: 935000, D: 701250, E: 374000, total: 3740000 }
+
+controls:
+  - second_fee_run_for_same_quarter_refused
+  - fee_run_self_approval_refused
+  - fee_terms_change_outside_registry_refused
+  - manager_payment_to_unverified_bank_details_refused
