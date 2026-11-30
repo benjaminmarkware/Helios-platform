@@ -3,7 +3,7 @@
 Status: **agreed** (30 Nov 2026). Ready to build. Nothing is built until this is confirmed. The worked example is `tests/acceptance/m2-fees-scenario.yaml`.
 
 ## What it does
-Each quarter, Helios calculates the fund's management fee, books it in each vehicle with GST, and calls it from investors. Fees are generated, not typed in. Every investor pays the same rate inside the fund. Fee discounts are paid by the manager to the investor directly, outside the fund, so they are not in Helios (decided by Ben, 30 Nov 2026).
+Each quarter, Helios calculates the fund's management fee and books it in each vehicle, with GST and any offsets, as an amount owed to the manager. Paying the manager is a separate step from the vehicle's cash. Fees are generated, not typed in. Every investor pays the same rate inside the fund. Fee discounts are paid by the manager to the investor directly, outside the fund, so they are not in Helios (decided by Ben, 30 Nov 2026).
 
 ## Fee terms
 Fund terms are set through the registry with maker-checker. A change takes effect from the start of a quarter.
@@ -30,7 +30,12 @@ Fund terms are set through the registry with maker-checker. A change takes effec
 4. **GST:** one tax invoice per vehicle, because each vehicle is a separate entity for GST. GST is 10% of the vehicle's fee; the RITC is 75% of the GST; the rest is non-recoverable.
 5. **Fee offsets:** see the next section. They reduce a vehicle's fee before GST.
 6. **Rounding:** half-up to the cent at each step. Any residual in a split goes on the largest share and is flagged.
-7. **Funding:** each vehicle's fee plus its full GST is **called from investors** pro rata to commitment, using the existing call engine. It counts against commitment, so it reduces undrawn. The fund pays the manager the GST-inclusive amount; the RITC comes back into fund cash through the BAS.
+7. **Funding (corrected by Ben, 30 Nov 2026):** the fee run **does not call** anything from investors. It books the fee as owed to the manager. The manager is paid from the vehicle's cash at bank, whatever that cash came from:
+   - a capital call that included a management fee amount, often pre-funding several quarters, which counts against commitment as now;
+   - investment proceeds;
+   - other fund cash.
+
+   The fund pays the manager the GST-inclusive amount. The RITC comes back into fund cash through the BAS.
 
 ## Fee offsets (decided by Ben, 30 Nov 2026)
 Transaction, monitoring, director and break fees that the manager or its affiliates receive from portfolio companies reduce the management fee.
@@ -59,11 +64,12 @@ Per vehicle, on the charge date:
 | | Management fee payable | net fee + GST |
 
 Then:
-- **Fee call:** an ordinary capital call with a management fee amount per vehicle equal to net fee + GST. It posts as now: Dr call receivable, Cr contributed capital. It can be its own call or sit alongside investment amounts in the same call.
 - **Paying the manager:** Dr management fee payable, Cr cash at bank.
   - Maker-checker applies.
   - The manager's bank details are held in the registry and must be verified, like an investor's.
   - The payment records the account paid and is approved exactly as reviewed.
+  - The review page shows the vehicle's cash at bank. If the payment is more than that cash, it shows a warning, not a refusal, because a fund may draw on a subscription facility.
+- **Calling money for fees:** an ordinary capital call with a management fee amount for whichever vehicles and periods the GP chooses. It counts against commitment as now.
 - **RITC refund:** Dr cash at bank, Cr GST receivable, when the BAS refund arrives.
 - **Quarter-end:** the fee, offsets and non-recoverable GST are expenses like any other, allocated by capital as now.
 
@@ -80,13 +86,14 @@ New accounts per vehicle: GST receivable (asset), Non-recoverable GST (expense) 
   - GST, RITC and non-recoverable GST add up per vehicle;
   - the journals balance.
 - **Offsets through maker-checker:** recording an offsettable fee needs a second person.
-- **The review page shows everything being approved:** basis, rate, days, gross fee per vehicle, each offset applied, carry-forward, net fee, GST, RITC and the call amounts.
+- **The review page shows everything being approved:** basis, rate, days, gross fee per vehicle, each offset applied, carry-forward, net fee, GST, RITC, and the amount owed to the manager.
 
 ## Decisions log
 All of the above were confirmed by Ben on 30 Nov 2026:
 - the quarter fraction and day count;
 - a mid-quarter investment period end, split by days;
 - the investment-capital vehicle split;
+- the fee run books the fee and does not call it; fees are paid from vehicle cash, however it was funded;
 - GST per vehicle invoice;
 - offsets per fund and fee type, defaulting to 100%;
 - the next fee of the holding vehicle, before GST, with carry-forward;

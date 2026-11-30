@@ -1,6 +1,8 @@
 # Milestone 2, part 1 acceptance scenario: management fees. DRAFT for Ben's review (30 Nov 2026).
 # Test data only. Amounts in cents. Builds on the Milestone 1 fund (Test Fund I, investors A–E).
 # Every investor pays the same rate; fee discounts are paid by the manager outside the fund (Ben, 30 Nov 2026).
+# The fee run books the fee as owed to the manager; it does not call it. The manager is paid from vehicle cash,
+# however that cash was funded (a call that included fees, investment proceeds, ...) (Ben, 30 Nov 2026).
 fund:
   name: Test Fund I
   first_close: 2026-10-01
@@ -33,8 +35,7 @@ fee_runs:
     note: nothing called for investments yet, so the whole fee goes to the default vehicle (LP)
     expect:
       vehicles:
-        LP: { gross_fee: 40000000, offset_applied: 0, net_fee: 40000000, gst: 4000000, ritc: 3000000, non_recoverable_gst: 1000000, called: 44000000, carry_forward: 0 }
-      called_by_investor: { A: 6600000, B: 13750000, C: 11000000, D: 8250000, E: 4400000, total: 44000000 }
+        LP: { gross_fee: 40000000, offset_applied: 0, net_fee: 40000000, gst: 4000000, ritc: 3000000, non_recoverable_gst: 1000000, owed_to_manager: 44000000, carry_forward: 0 }
 
   - id: q2_commitment_basis_split_by_investment_capital_with_offsets
     charge_date: 2027-01-01
@@ -42,9 +43,8 @@ fee_runs:
     investment_capital_at_2026_12_31: { LP: 480000000, TA: 233333333, TB: 0 }   # TA after the 1,000,000 return of capital; TB was called for expenses only
     expect:
       vehicles:
-        LP: { gross_fee: 26915888, offset_applied: 1000000, net_fee: 25915888, gst: 2591589, ritc: 1943692, non_recoverable_gst: 647897, called: 28507477, carry_forward: 0 }
-        TA: { gross_fee: 13084112, offset_applied: 5000000, net_fee: 8084112, gst: 808411, ritc: 606308, non_recoverable_gst: 202103, called: 8892523, carry_forward: 0 }
-      called_by_investor: { A: 5610000, B: 11687500, C: 9350000, D: 7012500, E: 3740000, total: 37400000 }
+        LP: { gross_fee: 26915888, offset_applied: 1000000, net_fee: 25915888, gst: 2591589, ritc: 1943692, non_recoverable_gst: 647897, owed_to_manager: 28507477, carry_forward: 0 }
+        TA: { gross_fee: 13084112, offset_applied: 5000000, net_fee: 8084112, gst: 808411, ritc: 606308, non_recoverable_gst: 202103, owed_to_manager: 8892523, carry_forward: 0 }
 
   - id: q3_invested_capital_basis_offset_exceeds_fee
     charge_date: 2027-04-01
@@ -52,14 +52,14 @@ fee_runs:
     invested_capital_at_2027_03_31: { LP: 480000000, TA: 200000000, TB: 0 }   # TA: 3,333,333.33 - 1,000,000 sold - 333,333.33 written off
     expect:
       vehicles:
-        LP: { gross_fee: 2400000, offset_applied: 0, net_fee: 2400000, gst: 240000, ritc: 180000, non_recoverable_gst: 60000, called: 2640000, carry_forward: 0 }
-        TA: { gross_fee: 1000000, offset_applied: 1000000, net_fee: 0, gst: 0, ritc: 0, non_recoverable_gst: 0, called: 0, carry_forward: 2000000 }
-      called_by_investor: { A: 396000, B: 825000, C: 660000, D: 495000, E: 264000, total: 2640000 }
+        LP: { gross_fee: 2400000, offset_applied: 0, net_fee: 2400000, gst: 240000, ritc: 180000, non_recoverable_gst: 60000, owed_to_manager: 2640000, carry_forward: 0 }
+        TA: { gross_fee: 1000000, offset_applied: 1000000, net_fee: 0, gst: 0, ritc: 0, non_recoverable_gst: 0, owed_to_manager: 0, carry_forward: 2000000 }
 
 controls:
   - second_fee_run_for_same_quarter_refused
   - fee_run_self_approval_refused
   - fee_terms_change_outside_registry_refused
   - manager_payment_to_unverified_bank_details_refused
+  - manager_payment_more_than_vehicle_cash_warned
   - offsettable_fee_self_approval_refused
   - offset_never_applied_twice
