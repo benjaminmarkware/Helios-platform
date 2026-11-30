@@ -1,6 +1,6 @@
 # Milestone 2, part 1 — Management fees
 
-Status: **draft for Ben's review** (30 Nov 2026). Calculation rules 1–4 confirmed by Ben, 30 Nov 2026; fee offset rules decided the same day. Nothing is built until this is confirmed. The worked example is `tests/acceptance/m2-fees-scenario.yaml`.
+Status: **agreed** (30 Nov 2026). Ready to build. Nothing is built until this is confirmed. The worked example is `tests/acceptance/m2-fees-scenario.yaml`.
 
 ## What it does
 Each quarter, Helios calculates the fund's management fee, books it in each vehicle with GST, and calls it from investors. Fees are generated, not typed in. Every investor pays the same rate inside the fund. Fee discounts are paid by the manager to the investor directly, outside the fund, so they are not in Helios (decided by Ben, 30 Nov 2026).
@@ -15,7 +15,7 @@ Fund terms are set through the registry with maker-checker. A change takes effec
 | Investment period end date | — | Required |
 | Default fee vehicle | LP | Used when no investment capital has been called yet |
 | Reduced input tax credit (RITC) rate | 75% | GST is 10% |
-| Fee offset percentage, per fee type | 100% each (*proposed*) | Transaction, monitoring, director, break and other fees; each type has its own percentage |
+| Fee offset percentage, per fee type | 100% each | Transaction, monitoring, director, break and other fees; each type has its own percentage |
 
 ## The calculation (decided by Ben, 30 Nov 2026)
 1. **Timing:** quarterly in advance, charged on the first day of each calendar quarter (Jul, Oct, Jan, Apr).
@@ -41,10 +41,11 @@ Transaction, monitoring, director and break fees that the manager or its affilia
    - Helios has no portfolio company register yet, so the preparer names the company and vehicle. If an investment is held in more than one vehicle, record one entry per vehicle.
 2. **Which fee it reduces:** the **next** fee run of the **vehicle holding the investment**, before GST. GST and the RITC are worked out on the net fee.
 3. **Carry-forward:** if a vehicle's offsets exceed its fee, the fee is nil and the excess **carries forward** on that vehicle to later quarters until used. The carry-forward balance shows on the fund page.
-4. **On the books** (*proposed*): show the gross fee and the offset separately, so the accounts and statements show both:
+4. **On the books:** show the gross fee and the offset separately, so the accounts and statements show both:
    - Dr management fees (gross);
    - Cr management fee offsets (a contra-expense);
    - payable on the net fee.
+5. **At wind-up:** any unused carry-forward is payable by the manager to the fund. It's booked as Dr receivable from the manager, Cr management fee offsets, and built with the wind-up work.
 
 ## Journals, in plain language
 Per vehicle, on the charge date:
@@ -81,10 +82,16 @@ New accounts per vehicle: GST receivable (asset), Non-recoverable GST (expense) 
 - **Offsets through maker-checker:** recording an offsettable fee needs a second person.
 - **The review page shows everything being approved:** basis, rate, days, gross fee per vehicle, each offset applied, carry-forward, net fee, GST, RITC and the call amounts.
 
-## To confirm
-1. **Default offset percentage:** 100% for each fee type, changeable per fund.
-2. **Gross and offset shown separately** on the books and statements (rather than booking only the net fee).
-3. **Unused carry-forward when the fund winds up:** paid by the manager to the fund, or lapsed? This can wait for the wind-up work.
+## Decisions log
+All of the above were confirmed by Ben on 30 Nov 2026:
+- the quarter fraction and day count;
+- a mid-quarter investment period end, split by days;
+- the investment-capital vehicle split;
+- GST per vehicle invoice;
+- offsets per fund and fee type, defaulting to 100%;
+- the next fee of the holding vehicle, before GST, with carry-forward;
+- gross fees and offsets shown separately;
+- unused carry-forward payable by the manager to the fund at wind-up.
 
 ## Not in this part
 - Late-closer catch-up fees and interest (equalisation, the next part).
