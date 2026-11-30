@@ -11,6 +11,7 @@ fund:
     investment_period_end: 2027-03-31        # short, so the scenario reaches the invested capital basis
     default_fee_vehicle: LP
     ritc_rate_percent: 75
+    offset_percent: { transaction: 100, monitoring: 50, director: 100, break: 100, other: 100 }   # monitoring at 50% to test a per-type rate
 
 # Activity between fee runs (as in Milestone 1, without the typed-in fee):
 activity:
@@ -19,6 +20,12 @@ activity:
   - { date: 2026-12-10, distribution: { TA: { return_of_capital: 100000000 } } }
   - { date: 2027-03-15, write_off_at_cost: { TA: 33333333 } }   # a write-off counts as a disposal
 
+# Fees received by the manager from portfolio companies (recorded with maker-checker):
+offsettable_fees:
+  - { date: 2026-12-15, company: Example Co One, vehicle: TA, type: transaction, received: 5000000 }   # offset 50,000.00 (100%)
+  - { date: 2026-12-15, company: Example Co Two, vehicle: LP, type: monitoring,  received: 2000000 }   # offset 10,000.00 (50%)
+  - { date: 2027-03-20, company: Example Co One, vehicle: TA, type: break,       received: 3000000 }   # offset 30,000.00 (100%)
+
 fee_runs:
   - id: q1_commitment_basis_default_vehicle
     charge_date: 2026-10-01
@@ -26,32 +33,33 @@ fee_runs:
     note: nothing called for investments yet, so the whole fee goes to the default vehicle (LP)
     expect:
       vehicles:
-        LP: { fee: 40000000, gst: 4000000, ritc: 3000000, non_recoverable_gst: 1000000, called: 44000000 }
+        LP: { gross_fee: 40000000, offset_applied: 0, net_fee: 40000000, gst: 4000000, ritc: 3000000, non_recoverable_gst: 1000000, called: 44000000, carry_forward: 0 }
       called_by_investor: { A: 6600000, B: 13750000, C: 11000000, D: 8250000, E: 4400000, total: 44000000 }
 
-  - id: q2_commitment_basis_split_by_investment_capital
+  - id: q2_commitment_basis_split_by_investment_capital_with_offsets
     charge_date: 2027-01-01
     basis: commitment
     investment_capital_at_2026_12_31: { LP: 480000000, TA: 233333333, TB: 0 }   # TA after the 1,000,000 return of capital; TB was called for expenses only
     expect:
       vehicles:
-        LP: { fee: 26915888, gst: 2691589, ritc: 2018692, non_recoverable_gst: 672897, called: 29607477 }
-        TA: { fee: 13084112, gst: 1308411, ritc: 981308, non_recoverable_gst: 327103, called: 14392523 }
-      called_by_investor: { A: 6600000, B: 13750000, C: 11000000, D: 8250000, E: 4400000, total: 44000000 }
-      rounding: one cent on Investor B in each vehicle's call lines (flagged)
+        LP: { gross_fee: 26915888, offset_applied: 1000000, net_fee: 25915888, gst: 2591589, ritc: 1943692, non_recoverable_gst: 647897, called: 28507477, carry_forward: 0 }
+        TA: { gross_fee: 13084112, offset_applied: 5000000, net_fee: 8084112, gst: 808411, ritc: 606308, non_recoverable_gst: 202103, called: 8892523, carry_forward: 0 }
+      called_by_investor: { A: 5610000, B: 11687500, C: 9350000, D: 7012500, E: 3740000, total: 37400000 }
 
-  - id: q3_invested_capital_basis
+  - id: q3_invested_capital_basis_offset_exceeds_fee
     charge_date: 2027-04-01
     basis: invested_capital
     invested_capital_at_2027_03_31: { LP: 480000000, TA: 200000000, TB: 0 }   # TA: 3,333,333.33 - 1,000,000 sold - 333,333.33 written off
     expect:
       vehicles:
-        LP: { fee: 2400000, gst: 240000, ritc: 180000, non_recoverable_gst: 60000, called: 2640000 }
-        TA: { fee: 1000000, gst: 100000, ritc: 75000, non_recoverable_gst: 25000, called: 1100000 }
-      called_by_investor: { A: 561000, B: 1168750, C: 935000, D: 701250, E: 374000, total: 3740000 }
+        LP: { gross_fee: 2400000, offset_applied: 0, net_fee: 2400000, gst: 240000, ritc: 180000, non_recoverable_gst: 60000, called: 2640000, carry_forward: 0 }
+        TA: { gross_fee: 1000000, offset_applied: 1000000, net_fee: 0, gst: 0, ritc: 0, non_recoverable_gst: 0, called: 0, carry_forward: 2000000 }
+      called_by_investor: { A: 396000, B: 825000, C: 660000, D: 495000, E: 264000, total: 2640000 }
 
 controls:
   - second_fee_run_for_same_quarter_refused
   - fee_run_self_approval_refused
   - fee_terms_change_outside_registry_refused
   - manager_payment_to_unverified_bank_details_refused
+  - offsettable_fee_self_approval_refused
+  - offset_never_applied_twice
