@@ -57,6 +57,8 @@ export type Change =
       kind: 'verify_banking';
       investorEntityId: string;
       method: 'phone_callback' | 'signed_form' | 'portal' | 'bank_letter';
+      /** The exact bank details being verified. Set from the registry when the request is made; never from the caller. */
+      expected?: BankDetails;
     }
   | {
       kind: 'create_commitment';
@@ -104,12 +106,23 @@ export function describeChange(change: Change): string {
 
 export async function proposeChange(pool: pg.Pool, args: { actor: string; change: Change }): Promise<string> {
   return logRefusals(pool, args.actor, 'proposeChange', async () => {
-    const summary = describeChange(args.change);
-    return withActor(pool, args.actor, async (c) =>
-      (await c.query<{ id: string }>(
+    let change = args.change;
+    let summary = describeChange(change);
+    return withActor(pool, args.actor, async (c) => {
+      if (change.kind === 'verify_banking') {
+        // Pin the request to the account on file now: approval verifies exactly this account, or nothing.
+        const e = (await c.query<{ legal_name: string; bank_account_name: string | null; bsb: string | null; bank_account_number: string | null }>(
+          'SELECT legal_name, bank_account_name, bsb, bank_account_number FROM investor_entity WHERE id = $1', [change.investorEntityId])).rows[0];
+        if (!e) throw new RegistryError('invalid', 'Investor entity not found.');
+        if (!e.bank_account_name || !e.bsb || !e.bank_account_number) throw new RegistryError('invalid', 'There are no bank details on file to verify.');
+        change = { ...change, expected: { accountName: e.bank_account_name, bsb: e.bsb, accountNumber: e.bank_account_number } };
+        summary = `Verify bank details for ${e.legal_name}: ${e.bank_account_name}, BSB ${e.bsb}, account ${e.bank_account_number} (by ${change.method.replace('_', ' ')})`;
+      }
+      return (await c.query<{ id: string }>(
         'INSERT INTO change_request (kind, payload, summary, prepared_by) VALUES ($1, $2, $3, $4) RETURNING id',
-        [args.change.kind, JSON.stringify(args.change), summary, args.actor],
-      )).rows[0]!.id);
+        [change.kind, JSON.stringify(change), summary, args.actor],
+      )).rows[0]!.id;
+    });
   });
 }
 
@@ -216,12 +229,18 @@ async function apply(c: pg.PoolClient, ch: Change, preparedBy: string, approvedB
     }
 
     case 'verify_banking': {
+      const x = ch.expected;
+      if (!x) throw new RegistryError('invalid', 'This verification request does not say which bank account it verifies. Reject it and request it again.');
       const r = await c.query(
         `UPDATE investor_entity SET banking_verified = true, banking_verified_by = $2, banking_verified_at = now(),
                 banking_verification_method = $3
-         WHERE id = $1 AND bsb IS NOT NULL AND bank_account_number IS NOT NULL`,
-        [ch.investorEntityId, approvedBy, ch.method]);
-      if (!r.rowCount) throw new RegistryError('invalid', 'There are no bank details on file to verify.');
+         WHERE id = $1 AND bank_account_name = $4 AND bsb = $5 AND bank_account_number = $6`,
+        [ch.investorEntityId, approvedBy, ch.method, x.accountName, x.bsb, x.accountNumber]);
+      if (!r.rowCount) {
+        throw new RegistryError('invalid',
+          `The bank details have changed since this verification was requested (it was for BSB ${x.bsb}, account ${x.accountNumber}). ` +
+          'Reject this request and verify the details now on file.');
+      }
       return { investorEntityId: ch.investorEntityId };
     }
 

@@ -7,7 +7,7 @@ import { isRefusal } from '../db/actor.js';
 import { ledgerRoutes } from './routes/ledger.js';
 import { fundRoutes } from './routes/funds.js';
 import { registryRoutes } from './routes/registry.js';
-import { au, auTime, aud, badge, layout, postButton, rejectForm, table, type AppDeps, type Env, type User } from './ui.js';
+import { auTime, aud, badge, layout, table, type AppDeps, type Env, type User } from './ui.js';
 
 const COOKIE = 'helios_user';
 
@@ -64,14 +64,13 @@ export function createApp(deps: AppDeps, opts: { signIn: 'local-test-users' }): 
     const theirs = items.filter((i) => i.preparedById !== me.id);
     const row = (i: QueueItem, canDecide: boolean) => html`<tr>
       <td>${i.kind}</td><td><a href="${i.link}">${i.summary}</a></td><td>${i.preparedBy}</td><td>${auTime(i.preparedAt)}</td>
-      <td>${canDecide ? html`<div class="actions">${i.approve ? postButton(i.approve, 'Approve', { tone: 'primary' }) : html`<a href="${i.link}">Review</a>`}
-        ${i.reject ? rejectForm(i.reject) : ''}${i.sendBack ? postButton(i.sendBack, 'Send back to draft') : ''}</div>` : badge('pending')}</td></tr>`;
+      <td>${canDecide ? html`<a href="${i.link}"><button class="primary">Review</button></a>` : badge('pending')}</td></tr>`;
     return c.html(layout(me, 'Work queue', html`
       <h2>Waiting for you to approve (${theirs.length})</h2>
       ${table(['Type', 'What', 'Prepared by', 'When', ''], theirs.map((i) => row(i, true)), 'Nothing is waiting for your approval.')}
       <h2>You prepared, waiting for someone else (${mine.length})</h2>
       ${table(['Type', 'What', 'Prepared by', 'When', ''], mine.map((i) => row(i, false)), 'Nothing you prepared is waiting.')}
-      <p class="muted">You cannot approve anything you prepared. Sign in as a different test user to approve these.</p>`));
+      <p class="muted">Approvals happen on each item's review page, which shows everything being approved. You cannot approve anything you prepared.</p>`));
   });
 
   app.get('/refusals', async (c) => {
@@ -105,7 +104,6 @@ export function createApp(deps: AppDeps, opts: { signIn: 'local-test-users' }): 
 
 interface QueueItem {
   kind: string; summary: string; link: string; preparedById: string; preparedBy: string; preparedAt: Date;
-  approve?: string; reject?: string; sendBack?: string;
 }
 
 async function workQueue(deps: AppDeps, _me: string): Promise<QueueItem[]> {
@@ -143,20 +141,19 @@ async function workQueue(deps: AppDeps, _me: string): Promise<QueueItem[]> {
     const base = { kind: r.kind, preparedById: r.prepared_by, preparedBy: r.preparer, preparedAt: r.prepared_at };
     switch (r.kind) {
       case 'Registry change':
-        return { ...base, summary: r.summary, link: `/registry#${r.id}`, approve: `/registry/${r.id}/approve`, reject: `/registry/${r.id}/reject` };
+        return { ...base, summary: r.summary, link: `/registry/${r.id}` };
       case 'Call receipts': {
         const [n, , , total] = r.summary.split(' ');
-        return { ...base, summary: `${n} receipt(s) totalling ${aud(total!)}`, link: `/receipts/${r.id}`,
-          approve: `/receipts/${r.id}/approve`, reject: `/receipts/${r.id}/reject` };
+        return { ...base, summary: `${n} receipt(s) totalling ${aud(total!)}`, link: `/receipts/${r.id}` };
       }
       case 'Distribution payment':
-        return { ...base, summary: r.summary, link: `/events/${r.extra}`, approve: `/payments/${r.id}/approve`, reject: `/payments/${r.id}/reject` };
+        return { ...base, summary: r.summary, link: `/payments/${r.id}` };
       case 'Ledger request':
-        return { ...base, summary: r.summary, link: `/vehicles/${r.extra}#requests`, approve: `/ledger-requests/${r.id}/approve`, reject: `/ledger-requests/${r.id}/reject` };
+        return { ...base, summary: r.summary, link: `/ledger-requests/${r.id}` };
       case 'Quarter-end close':
         return { ...base, summary: r.summary, link: `/closes/${r.id}` };
       default: // capital call / distribution
-        return { ...base, summary: r.summary, link: `/events/${r.id}`, approve: `/events/${r.id}/approve`, sendBack: `/events/${r.id}/send-back` };
+        return { ...base, summary: r.summary, link: `/events/${r.id}` };
     }
   });
 }

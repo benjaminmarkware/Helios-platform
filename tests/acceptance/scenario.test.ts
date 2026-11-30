@@ -15,7 +15,7 @@ import { issueCallNotices } from '../../src/documents/call-notice.js';
 import { fileStore } from '../../src/documents/store.js';
 import { commitmentBalances, trialBalance } from '../../src/ledger/balances.js';
 import { createTestFund, makePool, viaRegistry, type TestFund } from '../helpers.js';
-import { approveDistributionPayment, requestDistributionPayment } from '../../src/engines/post-distribution.js';
+import { approveDistributionPayment, requestDistributionPayment, paymentPayees } from '../../src/engines/post-distribution.js';
 import { approveReceipts, callLinesOutstanding, recordReceipts } from '../../src/engines/receipts.js';
 import { postJournals } from '../../src/ledger/post.js';
 import { createPeriod, startClosing } from '../../src/ledger/periods.js';
@@ -262,7 +262,7 @@ describe('Milestone 1 end to end', () => {
       await reg({ kind: 'verify_banking', investorEntityId: ent, method: 'phone_callback' });
     }
     const paymentId = await requestDistributionPayment(pool, { actor: f.preparer, eventId: distributionEventId, paymentDate: qe.distribution_paid });
-    await approveDistributionPayment(pool, { actor: f.approver, paymentId });
+    await approveDistributionPayment(pool, { actor: f.approver, paymentId, reviewedFingerprint: (await paymentPayees(pool, paymentId)).fingerprint });
 
     // Close each vehicle: prepared by one person, approved by another; checks must pass before the period locks.
     for (const v of ['LP', 'TA', 'TB'] as const) {
@@ -395,7 +395,7 @@ describe('Milestone 1 end to end', () => {
     const entA = (await pool.query('SELECT investor_entity_id FROM commitment WHERE id = $1', [f.commitments.A])).rows[0].investor_entity_id;
     await reg({ kind: 'update_investor_entity', investorEntityId: entA, bank: { accountName: 'Investor A Pty Ltd', bsb: '062-000', accountNumber: '99999999' } });
     const pay2 = await requestDistributionPayment(pool, { actor: f.preparer, eventId: dist2, paymentDate: '2027-02-20' });
-    await refused('payment_to_unverified_bank_details', f.approver, 'approveDistributionPayment', () => approveDistributionPayment(pool, { actor: f.approver, paymentId: pay2 }), /bank details are not verified for Investor A Pty Ltd/);
+    await refused('payment_to_unverified_bank_details', f.approver, 'approveDistributionPayment', async () => approveDistributionPayment(pool, { actor: f.approver, paymentId: pay2, reviewedFingerprint: (await paymentPayees(pool, pay2)).fingerprint }), /bank details are not verified for Investor A Pty Ltd/);
 
     expect([...new Set(tested)].sort()).toEqual([...cases].sort());
 

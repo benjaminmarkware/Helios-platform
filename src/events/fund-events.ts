@@ -11,7 +11,7 @@ import { formatAud } from '../money.js';
 
 export class FundEventError extends Error {
   constructor(
-    readonly code: 'invalid' | 'not_found' | 'maker_checker' | 'invalid_state',
+    readonly code: 'invalid' | 'not_found' | 'maker_checker' | 'invalid_state' | 'changed_since_review',
     message: string,
   ) {
     super(message);
