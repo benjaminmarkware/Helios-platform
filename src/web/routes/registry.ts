@@ -1,6 +1,7 @@
 import { Hono, type Context } from 'hono';
 import { html } from 'hono/html';
-import { approveChange, proposeChange, rejectChange, type BankDetails, type Change, type VehicleType } from '../../registry/changes.js';
+import { approveChange, feeTermsValues, proposeChange, rejectChange, type BankDetails, type Change, type VehicleType } from '../../registry/changes.js';
+import { FEE_TYPES, bpText, feeTermsAt, ppmText } from '../../fees/terms.js';
 import { parseDollars } from '../../money.js';
 import { au, auTime, aud, badge, layout, postButton, rejectForm, table, UserError, type Env } from '../ui.js';
 
@@ -118,6 +119,25 @@ registryRoutes.get('/registry/:id', async (c) => {
       body = html`<table>${field('Fund', fund?.name)}${field('Investor entity', e ? `${e.legal_name} (${e.investor})` : ch.investorEntityId)}
         ${field('KYC status', e?.kyc_status)}${field('Commitment', aud(parseDollars(ch.amount)))}${field('Close date', au(ch.closeDate))}</table>
         ${e && e.kyc_status !== 'approved' ? html`<div class="warn">KYC is not approved for this entity. Approval will be refused until it is.</div>` : ''}`;
+      break;
+    }
+    case 'set_fee_terms': {
+      const fund = (await pool.query<{ name: string }>('SELECT name FROM fund WHERE id = $1', [ch.fundId])).rows[0];
+      const vehicle = (await pool.query<{ code: string; name: string }>('SELECT code, name FROM vehicle WHERE id = $1', [ch.defaultFeeVehicleId])).rows[0];
+      const t = feeTermsValues(ch);
+      const now = await feeTermsAt(pool, ch.fundId, ch.effectiveFrom);
+      const cmp = (label: string, before: string | null | undefined, after: string) => html`<tr><th style="width:280px">${label}</th>
+        <td>${before ?? html`<span class="muted">—</span>`}</td><td>${before != null && before !== after ? html`<strong>${after}</strong> ${badge('changed')}` : after}</td></tr>`;
+      body = html`<table>${field('Fund', fund?.name)}${field('Takes effect from', au(ch.effectiveFrom))}</table>
+        <table><thead><tr><th></th><th>${now ? `In force before (from ${au(now.effectiveFrom)})` : 'In force before'}</th><th>Proposed</th></tr></thead><tbody>
+        ${cmp('Rate during the investment period', now && ppmText(now.rateInvestmentPeriodPpm), ppmText(t.ip))}
+        ${cmp('Rate after the investment period', now && ppmText(now.ratePostPeriodPpm), ppmText(t.post))}
+        ${cmp('Investment period ends', now && au(now.investmentPeriodEnd), au(ch.investmentPeriodEnd))}
+        ${cmp('Default fee vehicle', now ? (now.defaultFeeVehicleId === ch.defaultFeeVehicleId ? `${vehicle?.code}` : 'another vehicle') : undefined, `${vehicle?.code ?? '?'}`)}
+        ${cmp('Reduced input tax credit on GST', now && bpText(now.ritcBp), bpText(t.ritc))}
+        ${FEE_TYPES.map((x) => cmp(`Offset: ${x} fees`, now && bpText(now.offsetBp[x]), bpText(t.offsets[x])))}
+        </tbody></table>
+        <p class="muted">Terms already in force are never changed; these apply from ${au(ch.effectiveFrom)}.</p>`;
       break;
     }
   }
@@ -255,6 +275,39 @@ registryRoutes.get('/registry/new/commitment', async (c) => {
 registryRoutes.post('/registry/new/commitment', async (c) => {
   const b = await c.req.parseBody();
   return propose(c, { kind: 'create_commitment', fundId: str(b.fundId), investorEntityId: str(b.entityId), amount: str(b.amount), closeDate: str(b.closeDate) });
+});
+
+// --- Management fee terms -----------------------------------------------------------------------------
+registryRoutes.get('/registry/new/fee-terms', async (c) => {
+  const fundId = c.req.query('fund') ?? '';
+  const { pool } = c.get('deps');
+  const fund = (await pool.query<{ id: string; name: string }>('SELECT id, name FROM fund WHERE id = $1', [fundId])).rows[0];
+  if (!fund) return c.redirect('/funds');
+  const vehicles = (await pool.query<{ id: string; code: string; name: string }>('SELECT id, code, name FROM vehicle WHERE fund_id = $1 ORDER BY code', [fundId])).rows;
+  const now = (await pool.query<{ effective_from: string }>("SELECT to_char(max(effective_from), 'YYYY-MM-DD') AS effective_from FROM fund_fee_terms WHERE fund_id = $1", [fundId])).rows[0]?.effective_from;
+  const cur = now ? await feeTermsAt(pool, fundId, now) : null;
+  const pct = (bp: number) => (bp / 100).toString();
+  const rate = (ppm: number) => (ppm / 10000).toString();
+  return c.html(form(`Management fee terms — ${fund.name}`, '/registry/new/fee-terms', html`
+    <input type="hidden" name="fundId" value="${fund.id}">
+    <label>Takes effect from (the first day of a quarter: 1 January, April, July or October)</label><input type="date" name="effectiveFrom" required>
+    <label>Annual rate during the investment period (%)</label><input name="rateIp" required value="${cur ? rate(cur.rateInvestmentPeriodPpm) : '2.00'}" size="8">
+    <label>Annual rate after the investment period (%; blank = same as during)</label><input name="ratePost" value="${cur && cur.ratePostPeriodPpm !== cur.rateInvestmentPeriodPpm ? rate(cur.ratePostPeriodPpm) : ''}" size="8">
+    <label>Investment period ends</label><input type="date" name="ipEnd" required value="${cur?.investmentPeriodEnd ?? ''}">
+    <label>Default fee vehicle (used while nothing has been invested yet)</label>
+    <select name="defaultVehicle">${vehicles.map((v) => html`<option value="${v.id}" ${cur ? (cur.defaultFeeVehicleId === v.id ? 'selected' : '') : (v.code === 'LP' ? 'selected' : '')}>${v.code} — ${v.name}</option>`)}</select>
+    <label>Reduced input tax credit on GST (%)</label><input name="ritc" value="${cur ? pct(cur.ritcBp) : '75'}" size="6">
+    <label>Fee offset percentages (share of fees the manager receives from portfolio companies that reduces the fee)</label>
+    <table><tbody>${FEE_TYPES.map((x) => html`<tr><td>${x}</td><td><input name="offset_${x}" value="${cur ? pct(cur.offsetBp[x]) : '100'}" size="6"> %</td></tr>`)}</tbody></table>`, c.get('user')));
+});
+registryRoutes.post('/registry/new/fee-terms', async (c) => {
+  const b = await c.req.parseBody();
+  return propose(c, {
+    kind: 'set_fee_terms', fundId: str(b.fundId), effectiveFrom: str(b.effectiveFrom), rateInvestmentPeriod: str(b.rateIp),
+    ...(str(b.ratePost) ? { ratePostInvestmentPeriod: str(b.ratePost) } : {}), investmentPeriodEnd: str(b.ipEnd),
+    defaultFeeVehicleId: str(b.defaultVehicle), ritcPercent: str(b.ritc),
+    offsetPercent: Object.fromEntries(FEE_TYPES.map((x) => [x, str(b[`offset_${x}`])])),
+  });
 });
 
 // --- Investors list -----------------------------------------------------------------------------------

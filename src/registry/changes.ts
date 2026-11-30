@@ -1,6 +1,7 @@
 import type pg from 'pg';
 import { withActor, logRefusals } from '../db/actor.js';
 import { createStandardChart } from '../ledger/chart.js';
+import { FEE_TYPES, bpText, parseBp, parsePpm, ppmText, type FeeType } from '../fees/terms.js';
 import { formatAud, parseDollars } from '../money.js';
 
 /**
@@ -67,6 +68,22 @@ export type Change =
       /** Dollars as text, e.g. "12,000,000.00" — stored exactly in cents. */
       amount: string;
       closeDate: string;
+    }
+  | {
+      /** Management fee terms for a fund, from the start of a quarter (docs/SPEC-M2-FEES.md). Percentages as text. */
+      kind: 'set_fee_terms';
+      fundId: string;
+      effectiveFrom: string;
+      /** Annual rate during the investment period, e.g. "2.00". */
+      rateInvestmentPeriod: string;
+      /** Annual rate after it; defaults to the rate during. */
+      ratePostInvestmentPeriod?: string;
+      investmentPeriodEnd: string;
+      defaultFeeVehicleId: string;
+      /** Reduced input tax credit on GST, e.g. "75" (the default). */
+      ritcPercent?: string;
+      /** Offset percentage per fee type; each defaults to "100". */
+      offsetPercent?: Partial<Record<FeeType, string>>;
     };
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -101,7 +118,26 @@ export function describeChange(change: Change): string {
       need(cents > 0n, 'Commitment amount must be positive.');
       return `Create commitment of ${formatAud(cents)}`;
     }
+    case 'set_fee_terms': {
+      need(DATE.test(change.effectiveFrom) && DATE.test(change.investmentPeriodEnd), 'Dates must be YYYY-MM-DD.');
+      const [, mm, dd] = change.effectiveFrom.split('-');
+      need(dd === '01' && ['01', '04', '07', '10'].includes(mm!), 'Fee terms must take effect from the start of a quarter (1 January, April, July or October).');
+      const t = feeTermsValues(change);
+      return `Management fee terms from ${change.effectiveFrom}: ${ppmText(t.ip)} a year during the investment period (to ${change.investmentPeriodEnd}), ` +
+        `${ppmText(t.post)} after; RITC ${bpText(t.ritc)}; offsets ${FEE_TYPES.map((x) => `${x} ${bpText(t.offsets[x])}`).join(', ')}`;
+    }
   }
+}
+
+/** The fee terms of a set_fee_terms change as exact integers, with the agreed defaults filled in. */
+export function feeTermsValues(ch: Extract<Change, { kind: 'set_fee_terms' }>) {
+  const ip = parsePpm(ch.rateInvestmentPeriod);
+  return {
+    ip,
+    post: ch.ratePostInvestmentPeriod?.trim() ? parsePpm(ch.ratePostInvestmentPeriod) : ip,
+    ritc: parseBp(ch.ritcPercent?.trim() || '75'),
+    offsets: Object.fromEntries(FEE_TYPES.map((x) => [x, parseBp(ch.offsetPercent?.[x]?.trim() || '100')])) as Record<FeeType, number>,
+  };
 }
 
 export async function proposeChange(pool: pg.Pool, args: { actor: string; change: Change }): Promise<string> {
@@ -242,6 +278,19 @@ async function apply(c: pg.PoolClient, ch: Change, preparedBy: string, approvedB
           'Reject this request and verify the details now on file.');
       }
       return { investorEntityId: ch.investorEntityId };
+    }
+
+    case 'set_fee_terms': {
+      const t = feeTermsValues(ch);
+      return {
+        feeTermsId: await one(c,
+          `INSERT INTO fund_fee_terms (fund_id, effective_from, rate_investment_period_ppm, rate_post_period_ppm, investment_period_end,
+             default_fee_vehicle_id, ritc_bp, offset_transaction_bp, offset_monitoring_bp, offset_director_bp, offset_break_bp, offset_other_bp,
+             prepared_by, approved_by)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING id`,
+          [ch.fundId, ch.effectiveFrom, t.ip, t.post, ch.investmentPeriodEnd, ch.defaultFeeVehicleId, t.ritc,
+            t.offsets.transaction, t.offsets.monitoring, t.offsets.director, t.offsets.break, t.offsets.other, preparedBy, approvedBy]),
+      };
     }
 
     case 'create_commitment':

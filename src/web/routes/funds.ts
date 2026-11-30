@@ -13,6 +13,7 @@ import {
   approve, cancel, CALL_PURPOSES, createDraft, DISTRIBUTION_PURPOSES, sendBack, submitForApproval,
   type ComponentInput, type EventType, type Purpose,
 } from '../../events/fund-events.js';
+import { FEE_TYPES, bpText, feeTermsHistory, ppmText, approveOffsettableFee, recordOffsettableFee, rejectOffsettableFee, type FeeType } from '../../fees/terms.js';
 import { commitmentBalances } from '../../ledger/balances.js';
 import { formatDuration, serviceLevels } from '../../reporting/service-levels.js';
 import { au, auTime, aud, badge, dollarsField, layout, postButton, rejectForm, table, UserError, type Env } from '../ui.js';
@@ -59,6 +60,12 @@ fundRoutes.get('/funds/:id', async (c) => {
      FROM period p JOIN vehicle v ON v.id = p.vehicle_id WHERE v.fund_id = $1 GROUP BY p.end_date ORDER BY p.end_date DESC`, [fundId])).rows;
 
   const sl = await serviceLevels(pool, fundId);
+  const terms = await feeTermsHistory(pool, fundId);
+  const codeOf = new Map(vehicles.map((v) => [v.id, v.code]));
+  const offsets = (await pool.query<{ id: string; received_date: string; code: string; company: string; fee_type: string; amount: string; offset_bp: number; offset_cents: string; status: string }>(
+    `SELECT o.id, to_char(o.received_date, 'YYYY-MM-DD') AS received_date, v.code, o.company, o.fee_type, o.amount_cents::text AS amount,
+            o.offset_bp, o.offset_cents::text, o.status
+     FROM offsettable_fee o JOIN vehicle v ON v.id = o.vehicle_id WHERE o.fund_id = $1 ORDER BY o.received_date DESC, o.prepared_at DESC`, [fundId])).rows;
   let totals = { commit: 0n, contributed: 0n, undrawn: 0n };
   const commitmentRows = commitments.map((cm) => {
     const b = bal.get(cm.id);
@@ -76,6 +83,17 @@ fundRoutes.get('/funds/:id', async (c) => {
     <h2>Commitments</h2>
     <p><a href="/registry/new/commitment?fund=${fundId}">New commitment</a> (through the registry)</p>
     ${table(['Investor entity', 'Close date', 'Status', 'Commitment', 'Contributed', 'Undrawn'], commitmentRows)}
+    <h2>Management fee terms</h2>
+    <p><a href="/registry/new/fee-terms?fund=${fundId}">${terms.length ? 'Change fee terms from a later quarter' : 'Set fee terms'}</a> (through the registry)</p>
+    ${table(['From', 'Rate during investment period', 'Rate after', 'Investment period ends', 'Default fee vehicle', 'RITC', 'Offsets'], terms.map((t, i) => html`<tr>
+      <td>${au(t.effectiveFrom)}${i === 0 ? html` ${badge('active')}` : ''}</td><td>${ppmText(t.rateInvestmentPeriodPpm)}</td><td>${ppmText(t.ratePostPeriodPpm)}</td>
+      <td>${au(t.investmentPeriodEnd)}</td><td>${codeOf.get(t.defaultFeeVehicleId) ?? ''}</td><td>${bpText(t.ritcBp)}</td>
+      <td class="muted">${FEE_TYPES.map((x) => `${x} ${bpText(t.offsetBp[x])}`).join(', ')}</td></tr>`), 'No fee terms yet. Fees cannot be calculated until they are set.')}
+    <h2>Fees received by the manager (fee offsets)</h2>
+    <p><a href="/funds/${fundId}/offsets/new">Record a fee received by the manager</a></p>
+    ${table(['Received', 'Vehicle', 'Company', 'Type', 'Amount received', 'Offset %', 'Offset', 'Status'], offsets.map((o) => html`<tr><td>${au(o.received_date)}</td><td>${o.code}</td>
+      <td><a href="/offsets/${o.id}">${o.company}</a></td><td>${o.fee_type}</td><td class="num">${aud(o.amount)}</td><td>${bpText(o.offset_bp)}</td>
+      <td class="num">${aud(o.offset_cents)}</td><td>${badge(o.status)}</td></tr>`), 'None recorded.')}
     <h2>Capital calls and distributions</h2>
     <p><a href="/funds/${fundId}/events/new?type=capital_call">New capital call</a> · <a href="/funds/${fundId}/events/new?type=distribution">New distribution</a></p>
     ${table(['Date', 'Type', 'Description', 'Status', 'Total'], events.map((e) => html`<tr><td>${au(e.event_date)}</td><td>${label(e.event_type)}</td>
@@ -101,6 +119,72 @@ fundRoutes.post('/funds/:id/statements', async (c) => {
   const { pool, store } = c.get('deps');
   await issueCapitalStatements(pool, { actor: c.get('user').id, fundId: c.req.param('id'), periodEnd: str(c.req.query('period')), store });
   return c.redirect(`/funds/${c.req.param('id')}`);
+});
+
+// --- Fee offsets: fees received by the manager from portfolio companies ----------------------------------
+fundRoutes.get('/funds/:id/offsets/new', async (c) => {
+  const { pool } = c.get('deps');
+  const fundId = c.req.param('id');
+  const vehicles = (await pool.query<{ id: string; code: string; name: string }>('SELECT id, code, name FROM vehicle WHERE fund_id = $1 ORDER BY code', [fundId])).rows;
+  return c.html(layout(c.get('user'), 'Record a fee received by the manager', html`
+    <form method="post" action="/funds/${fundId}/offsets" class="stack card">
+      <label>Date the manager received it</label><input type="date" name="receivedDate" required>
+      <label>Portfolio company</label><input name="company" required size="40">
+      <label>Vehicle holding the investment (record one entry per vehicle if it is held in more than one)</label>
+      <select name="vehicleId">${vehicles.map((v) => html`<option value="${v.id}">${v.code} — ${v.name}</option>`)}</select>
+      <label>Fee type</label><select name="feeType">${FEE_TYPES.map((x) => html`<option>${x}</option>`)}</select>
+      <label>Amount received (AUD, excluding GST)</label><input class="num" name="amount" required>
+      <label>Note (optional)</label><input name="note" size="60">
+      <p class="muted">The offset is worked out from the fund's percentage for this fee type, in force on the date received. It reduces that vehicle's next management fee, before GST. A second person approves it.</p>
+      <p><button class="primary">Submit for approval</button> <a href="/funds/${fundId}">Cancel</a></p>
+    </form>`));
+});
+
+fundRoutes.post('/funds/:id/offsets', async (c) => {
+  const b = await c.req.parseBody();
+  const id = await recordOffsettableFee(c.get('deps').pool, {
+    actor: c.get('user').id, fundId: c.req.param('id'), vehicleId: str(b.vehicleId), receivedDate: str(b.receivedDate),
+    company: str(b.company), feeType: str(b.feeType) as FeeType, amountCents: dollarsField(b.amount, 'Amount received'),
+    ...(str(b.note) ? { note: str(b.note) } : {}),
+  });
+  return c.redirect(`/offsets/${id}`);
+});
+
+fundRoutes.get('/offsets/:id', async (c) => {
+  const { pool } = c.get('deps');
+  const me = c.get('user');
+  const o = (await pool.query<{
+    id: string; fund_id: string; fund: string; code: string; received_date: string; company: string; fee_type: string; amount: string;
+    offset_bp: number; offset_cents: string; note: string | null; status: string; prepared_by: string; preparer: string; prepared_at: Date;
+    decider: string | null; decided_at: Date | null; rejection_reason: string | null;
+  }>(`SELECT o.id, o.fund_id, f.name AS fund, v.code, to_char(o.received_date, 'YYYY-MM-DD') AS received_date, o.company, o.fee_type,
+             o.amount_cents::text AS amount, o.offset_bp, o.offset_cents::text, o.note, o.status, o.prepared_by, p.name AS preparer, o.prepared_at,
+             d.name AS decider, o.decided_at, o.rejection_reason
+      FROM offsettable_fee o JOIN fund f ON f.id = o.fund_id JOIN vehicle v ON v.id = o.vehicle_id JOIN app_user p ON p.id = o.prepared_by
+      LEFT JOIN app_user d ON d.id = o.decided_by WHERE o.id = $1`, [c.req.param('id')])).rows[0];
+  if (!o) return c.notFound();
+  const row = (k: string, v: unknown) => html`<tr><th style="width:240px">${k}</th><td>${v as string}</td></tr>`;
+  return c.html(layout(me, `Fee received by the manager: ${o.company}`, html`
+    <p><a href="/funds/${o.fund_id}">${o.fund}</a> · ${badge(o.status)} · Recorded by ${o.preparer} ${auTime(o.prepared_at)}${o.decider ? ` · Decided by ${o.decider} ${auTime(o.decided_at)}` : ''}</p>
+    ${o.rejection_reason ? html`<div class="warn">Rejected: ${o.rejection_reason}</div>` : ''}
+    <div class="card"><table>
+      ${row('Portfolio company', o.company)}${row('Vehicle holding the investment', o.code)}${row('Received by the manager on', au(o.received_date))}
+      ${row('Fee type', o.fee_type)}${row('Amount received', aud(o.amount))}${row('Offset percentage (fund terms on that date)', bpText(o.offset_bp))}
+      ${row('Offset against the next management fee', html`<strong>${aud(o.offset_cents)}</strong>`)}${o.note ? row('Note', o.note) : ''}
+    </table></div>
+    <p class="muted">Once approved, the offset reduces ${o.code}'s next management fee before GST. Any amount larger than that fee carries forward on ${o.code}.</p>
+    ${o.status === 'requested' ? (o.prepared_by === me.id ? html`<p class="muted">You recorded this. Someone else must review and approve it.</p>`
+      : html`<div class="actions">${postButton(`/offsets/${o.id}/approve`, 'Approve', { tone: 'primary' })}${rejectForm(`/offsets/${o.id}/reject`)}</div>`) : ''}`));
+});
+
+fundRoutes.post('/offsets/:id/approve', async (c) => {
+  await approveOffsettableFee(c.get('deps').pool, { actor: c.get('user').id, feeId: c.req.param('id') });
+  return c.redirect(`/offsets/${c.req.param('id')}`);
+});
+fundRoutes.post('/offsets/:id/reject', async (c) => {
+  const b = await c.req.parseBody();
+  await rejectOffsettableFee(c.get('deps').pool, { actor: c.get('user').id, feeId: c.req.param('id'), reason: str(b.reason) });
+  return c.redirect(`/offsets/${c.req.param('id')}`);
 });
 
 // --- Fund events --------------------------------------------------------------------------------------

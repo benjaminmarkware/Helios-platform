@@ -113,6 +113,27 @@ describe('admin interface: Milestone 1 scenario by hand', () => {
     expect(page.text).toContain('$80,000,000.00');
   });
 
+  it('management fee terms and fee offsets through the screens, with a review before approval', async () => {
+    expect((await pat.get(`/funds/${fundId}`)).text).toContain('Fees cannot be calculated until they are set');
+    await pat.submit('/registry/new/fee-terms', { fundId, effectiveFrom: '2026-10-01', rateIp: '2.00', ratePost: '', ipEnd: '2027-03-31',
+      defaultVehicle: v.LP!, ritc: '75', offset_transaction: '100', offset_monitoring: '50', offset_director: '100', offset_break: '100', offset_other: '100' });
+    const { id: change } = await one<{ id: string }>(`SELECT id FROM change_request WHERE kind = 'set_fee_terms' ORDER BY prepared_at DESC LIMIT 1`);
+    const review = await alex.get(`/registry/${change}`);
+    for (const t of ['Rate during the investment period', '2.00%', '31/03/2027', '75%', 'Offset: monitoring fees', '50%']) expect(review.text).toContain(t);
+    await alex.submit(`/registry/${change}/approve`);
+
+    const offset = await pat.submit(`/funds/${fundId}/offsets`, { receivedDate: '2026-12-15', company: 'Example Co Two', vehicleId: v.LP!,
+      feeType: 'monitoring', amount: '20,000.00' });
+    const page = await alex.get(offset);
+    expect(page.text).toContain('$10,000.00'); // 50% of $20,000.00
+    expect((await alex.get('/')).text).toContain(`href="${offset}"`);
+    expect(await pat.refused(`${offset}/approve`)).toMatch(/someone else/);
+    await alex.submit(`${offset}/approve`);
+    const fund = await pat.get(`/funds/${fundId}`);
+    expect(fund.text).toContain('Example Co Two');
+    expect(fund.text).toContain('2.00%');
+  });
+
   it('step 1: capital call prepared by Pat, approved by Alex, posted, notices issued — every line to the cent', async () => {
     const event = await pat.submit(`/funds/${fundId}/events`, {
       type: 'capital_call', eventDate: '2026-12-01', dueDate: '2026-12-15', description: 'Call 1',
@@ -298,7 +319,7 @@ describe('admin interface: Milestone 1 scenario by hand', () => {
     const { id: accountId } = await one<{ id: string }>(`SELECT id FROM account WHERE vehicle_id = $1 AND role = 'cash'`, [v.LP]);
     for (const url of ['/', '/funds', `/funds/${fundId}`, `/funds/${fundId}/documents`, '/registry', '/investors', `/vehicles/${v.TB}`,
       `/vehicles/${v.LP}/journals/new`, `/journals/${journalId}`, `/accounts/${accountId}`, `/funds/${fundId}/events/new?type=distribution`,
-      '/registry/new/fund', '/registry/new/commitment', '/registry/new/entity-update']) {
+      '/registry/new/fund', '/registry/new/commitment', '/registry/new/entity-update', `/registry/new/fee-terms?fund=${fundId}`, `/funds/${fundId}/offsets/new`]) {
       const r = await pat.get(url);
       expect(r.status, url).toBe(200);
     }
