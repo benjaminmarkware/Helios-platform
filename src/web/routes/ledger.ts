@@ -75,9 +75,8 @@ ledgerRoutes.get('/vehicles/:id', async (c) => {
     <h2 id="requests">Ledger requests</h2>
     ${table(['Request', 'Status', 'Prepared by', 'When', ''], requests.map((r) => html`<tr><td>${r.summary}${r.rejection_reason ? html`<br><span class="muted">Rejected: ${r.rejection_reason}</span>` : ''}</td>
       <td>${badge(r.status)}</td><td>${r.preparer}</td><td>${auTime(r.prepared_at)}</td>
-      <td>${r.status === 'requested' ? (r.prepared_by === me.id ? html`<span class="muted">Needs another person</span>`
-        : html`<div class="actions">${postButton(`/ledger-requests/${r.id}/approve`, 'Approve', { tone: 'primary' })}${rejectForm(`/ledger-requests/${r.id}/reject`)}</div>`)
-        : r.result_journal_id ? html`<a href="/journals/${r.result_journal_id}">Journal</a>` : (r.decider ? `by ${r.decider}` : '')}</td></tr>`), 'No requests.')}
+      <td><a href="/ledger-requests/${r.id}">${r.status === 'requested' && r.prepared_by !== me.id ? 'Review and approve' : 'View'}</a>
+        ${r.result_journal_id ? html` · <a href="/journals/${r.result_journal_id}">Journal</a>` : ''}</td></tr>`), 'No requests.')}
     <h2>Journals</h2>
     ${table(['Date', 'Description', 'Source', 'Amount', 'Prepared', 'Approved'], journals.map((j) => html`<tr><td>${au(j.journal_date)}</td>
       <td><a href="/journals/${j.id}">${j.description}</a></td><td>${j.source_type.replace(/_/g, ' ')}</td><td class="num">${aud(j.debits)}</td><td>${j.preparer}</td><td>${j.approver}</td></tr>`))}`));
@@ -145,8 +144,7 @@ ledgerRoutes.get('/journals/:id', async (c) => {
 ledgerRoutes.post('/journals/:id/reverse', async (c) => {
   const b = await c.req.parseBody();
   const id = await requestReversal(c.get('deps').pool, { actor: c.get('user').id, journalId: c.req.param('id'), reason: str(b.reason), ...(str(b.date) ? { date: str(b.date) } : {}) });
-  const v = (await c.get('deps').pool.query<{ vehicle_id: string }>('SELECT vehicle_id FROM ledger_request WHERE id = $1', [id])).rows[0]!;
-  return c.redirect(`/vehicles/${v.vehicle_id}#requests`);
+  return c.redirect(`/ledger-requests/${id}`);
 });
 
 // --- Manual journals ----------------------------------------------------------------------------------
@@ -191,21 +189,83 @@ ledgerRoutes.post('/vehicles/:id/journals', async (c) => {
     const memo = str(b[`memo${i}`]);
     lines.push({ accountId, amountCents: debit || -credit, ...(positionId ? { positionId } : {}), ...(memo ? { memo } : {}) });
   }
-  await requestJournal(c.get('deps').pool, { actor: c.get('user').id,
+  const requestId = await requestJournal(c.get('deps').pool, { actor: c.get('user').id,
     journal: { vehicleId: c.req.param('id'), date: str(b.date), description: str(b.description), lines } });
-  return c.redirect(`/vehicles/${c.req.param('id')}#requests`);
+  return c.redirect(`/ledger-requests/${requestId}`);
 });
 
-const requestVehicle = async (c: Context<Env>, id: string) =>
-  (await c.get('deps').pool.query<{ vehicle_id: string }>('SELECT vehicle_id FROM ledger_request WHERE id = $1', [id])).rows[0]?.vehicle_id;
+// --- Review a ledger request: the full journal, reversal or reopening being approved -----------------------
+ledgerRoutes.get('/ledger-requests/:id', async (c) => {
+  const { pool } = c.get('deps');
+  const me = c.get('user');
+  const r = (await pool.query<{
+    id: string; kind: string; vehicle_id: string; code: string; summary: string; status: string; prepared_by: string; preparer: string; prepared_at: Date;
+    decider: string | null; decided_at: Date | null; rejection_reason: string | null; result_journal_id: string | null;
+    payload: { date?: string; description?: string; journalId?: string; periodId?: string; reason?: string;
+      lines?: Array<{ accountId: string; amountCents: string; positionId?: string; memo?: string }> };
+  }>(`SELECT lr.id, lr.kind, lr.vehicle_id, v.code, lr.summary, lr.status, lr.prepared_by, p.name AS preparer, lr.prepared_at,
+             d.name AS decider, lr.decided_at, lr.rejection_reason, lr.result_journal_id, lr.payload
+      FROM ledger_request lr JOIN vehicle v ON v.id = lr.vehicle_id JOIN app_user p ON p.id = lr.prepared_by LEFT JOIN app_user d ON d.id = lr.decided_by
+      WHERE lr.id = $1`, [c.req.param('id')])).rows[0];
+  if (!r) return c.notFound();
+  const accounts = new Map((await pool.query<{ id: string; label: string }>(
+    "SELECT id, code || ' ' || name AS label FROM account WHERE vehicle_id = $1", [r.vehicle_id])).rows.map((a) => [a.id, a.label]));
+  const investors = new Map((await pool.query<{ id: string; legal_name: string }>(
+    `SELECT po.id, ie.legal_name FROM position po JOIN commitment cm ON cm.id = po.commitment_id JOIN investor_entity ie ON ie.id = cm.investor_entity_id
+     WHERE po.vehicle_id = $1`, [r.vehicle_id])).rows.map((x) => [x.id, x.legal_name]));
+  const linesTable = (lines: Array<{ account: string; investor?: string; amount: bigint; memo?: string | null }>) => {
+    const dr = lines.reduce((t, l) => t + (l.amount > 0n ? l.amount : 0n), 0n);
+    const cr = -lines.reduce((t, l) => t + (l.amount < 0n ? l.amount : 0n), 0n);
+    return table(['Account', 'Investor', 'Debit', 'Credit', 'Memo'], [
+      ...lines.map((l) => html`<tr><td>${l.account}</td><td>${l.investor ?? ''}</td><td class="num">${l.amount > 0n ? aud(l.amount) : ''}</td>
+        <td class="num">${l.amount < 0n ? aud(-l.amount) : ''}</td><td>${l.memo ?? ''}</td></tr>`),
+      html`<tr class="total"><td>Total</td><td></td><td class="num">${aud(dr)}</td><td class="num">${aud(cr)}</td><td></td></tr>`]);
+  };
+  const p = r.payload;
+  let body: ReturnType<typeof html>;
+  if (r.kind === 'post_journal') {
+    body = html`<table><tr><th style="width:200px">Vehicle</th><td>${r.code}</td></tr><tr><th>Date</th><td>${au(p.date)}</td></tr>
+      <tr><th>Description</th><td>${p.description}</td></tr></table>
+      ${linesTable((p.lines ?? []).map((l) => ({ account: accounts.get(l.accountId) ?? l.accountId, ...(l.positionId ? { investor: investors.get(l.positionId) ?? l.positionId } : {}),
+        amount: BigInt(l.amountCents), memo: l.memo ?? null })))}
+      <p class="muted">Approving posts exactly these lines.</p>`;
+  } else if (r.kind === 'reverse_journal') {
+    const j = (await pool.query<{ journal_date: string; description: string }>(
+      "SELECT to_char(journal_date, 'YYYY-MM-DD') AS journal_date, description FROM journal WHERE id = $1", [p.journalId])).rows[0];
+    const orig = (await pool.query<{ label: string; legal_name: string | null; amount: string; memo: string | null }>(
+      `SELECT a.code || ' ' || a.name AS label, ie.legal_name, l.amount_cents::text AS amount, l.memo FROM journal_line l JOIN account a ON a.id = l.account_id
+       LEFT JOIN position po ON po.id = l.position_id LEFT JOIN commitment cm ON cm.id = po.commitment_id LEFT JOIN investor_entity ie ON ie.id = cm.investor_entity_id
+       WHERE l.journal_id = $1 ORDER BY (l.amount_cents < 0), a.code`, [p.journalId])).rows;
+    body = html`<table><tr><th style="width:200px">Vehicle</th><td>${r.code}</td></tr>
+      <tr><th>Journal to reverse</th><td><a href="/journals/${p.journalId}">${j?.description}</a>, dated ${au(j?.journal_date)}</td></tr>
+      <tr><th>Reversal date</th><td>${au(p.date ?? j?.journal_date)}</td></tr><tr><th>Reason</th><td>${p.reason}</td></tr></table>
+      <h2>The reversal will post (the original with debits and credits swapped)</h2>
+      ${linesTable(orig.map((l) => ({ account: l.label, ...(l.legal_name ? { investor: l.legal_name } : {}), amount: -BigInt(l.amount), memo: l.memo })))}`;
+  } else {
+    const per = (await pool.query<{ start_date: string; end_date: string; status: string }>(
+      "SELECT to_char(start_date, 'YYYY-MM-DD') AS start_date, to_char(end_date, 'YYYY-MM-DD') AS end_date, status FROM period WHERE id = $1", [p.periodId])).rows[0];
+    body = html`<table><tr><th style="width:200px">Vehicle</th><td>${r.code}</td></tr>
+      <tr><th>Period</th><td>${au(per?.start_date)} to ${au(per?.end_date)} (${per?.status})</td></tr><tr><th>Reason</th><td>${p.reason}</td></tr></table>
+      <div class="warn">Reopening a closed and locked period counts as a restatement. Any change will need a fresh quarter-end close, and statements already issued for this period may need reissuing.</div>`;
+  }
+  const kindLabel = { post_journal: 'Manual journal', reverse_journal: 'Reversal', reopen_period: 'Reopen a locked period' }[r.kind] ?? r.kind;
+  return c.html(layout(me, `${kindLabel} — ${r.code}`, html`
+    <p><a href="/vehicles/${r.vehicle_id}#requests">${r.code}</a> · ${badge(r.status)} · Prepared by ${r.preparer} ${auTime(r.prepared_at)}${r.decider ? ` · Decided by ${r.decider} ${auTime(r.decided_at)}` : ''}
+      ${r.result_journal_id ? html` · <a href="/journals/${r.result_journal_id}">Posted journal</a>` : ''}</p>
+    ${r.rejection_reason ? html`<div class="warn">Rejected: ${r.rejection_reason}</div>` : ''}
+    <div class="card">${body}</div>
+    ${r.status === 'requested' ? (r.prepared_by === me.id ? html`<p class="muted">You prepared this. Someone else must review and approve it.</p>`
+      : html`<div class="actions">${postButton(`/ledger-requests/${r.id}/approve`, 'Approve', { tone: 'primary' })}${rejectForm(`/ledger-requests/${r.id}/reject`)}</div>`) : ''}`));
+});
+
 ledgerRoutes.post('/ledger-requests/:id/approve', async (c) => {
   await approveLedgerRequest(c.get('deps').pool, { actor: c.get('user').id, requestId: c.req.param('id') });
-  return c.redirect(`/vehicles/${await requestVehicle(c, c.req.param('id'))}#requests`);
+  return c.redirect(`/ledger-requests/${c.req.param('id')}`);
 });
 ledgerRoutes.post('/ledger-requests/:id/reject', async (c) => {
   const b = await c.req.parseBody();
   await rejectLedgerRequest(c.get('deps').pool, { actor: c.get('user').id, requestId: c.req.param('id'), reason: str(b.reason) });
-  return c.redirect(`/vehicles/${await requestVehicle(c, c.req.param('id'))}#requests`);
+  return c.redirect(`/ledger-requests/${c.req.param('id')}`);
 });
 
 // --- Periods and the quarter-end close ----------------------------------------------------------------
@@ -221,8 +281,8 @@ ledgerRoutes.post('/periods/:id/start-closing', async (c) => {
 
 ledgerRoutes.post('/periods/:id/reopen', async (c) => {
   const b = await c.req.parseBody();
-  await requestReopen(c.get('deps').pool, { actor: c.get('user').id, periodId: c.req.param('id'), reason: str(b.reason) });
-  return c.redirect(`/vehicles/${(await periodVehicle(c, c.req.param('id')))?.vehicle_id}#requests`);
+  const requestId = await requestReopen(c.get('deps').pool, { actor: c.get('user').id, periodId: c.req.param('id'), reason: str(b.reason) });
+  return c.redirect(`/ledger-requests/${requestId}`);
 });
 
 ledgerRoutes.get('/periods/:id/close', async (c) => {

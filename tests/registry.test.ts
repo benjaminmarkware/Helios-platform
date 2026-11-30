@@ -160,6 +160,26 @@ describe('banking', () => {
       .toEqual([false, null, '87654321']);
   });
 
+  it('a verification is pinned to the account on file when requested: if the details change before approval, it is refused', async () => {
+    const ent = await newInvestor();
+    // Pat asks for the current account to be verified; meanwhile the account is changed to a different one.
+    const verify = await proposeChange(pool, { actor: f.preparer, change: { kind: 'verify_banking', investorEntityId: ent, method: 'phone_callback' } });
+    const summary = (await pool.query('SELECT summary FROM change_request WHERE id = $1', [verify])).rows[0].summary;
+    expect(summary).toContain(`BSB ${bank.bsb}, account ${bank.accountNumber}`);
+    await viaRegistry(pool, f.preparer, f.approver, {
+      kind: 'update_investor_entity', investorEntityId: ent, bank: { ...bank, accountNumber: '55554444' },
+    });
+    // Approving the old request must not verify the new, unchecked account.
+    await expect(approveChange(pool, { actor: f.approver, changeId: verify }))
+      .rejects.toThrow(`changed since this verification was requested (it was for BSB ${bank.bsb}, account ${bank.accountNumber})`);
+    expect((await entity(ent)).banking_verified).toBe(false);
+    // A verification request cannot name its own account: the registry's details are always used.
+    const forged = await proposeChange(pool, { actor: f.preparer, change: {
+      kind: 'verify_banking', investorEntityId: ent, method: 'phone_callback', expected: { ...bank, accountNumber: '99999999' } } });
+    const payload = (await pool.query('SELECT payload FROM change_request WHERE id = $1', [forged])).rows[0].payload;
+    expect(payload.expected.accountNumber).toBe('55554444');
+  });
+
   it('cannot verify bank details that are not on file', async () => {
     const { entityIds } = await viaRegistry<{ entityIds: string[] }>(pool, f.preparer, f.approver, {
       kind: 'create_investor', name: 'No Bank', entities: [{ legalName: 'No Bank Pty Ltd' }],

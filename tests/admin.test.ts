@@ -39,6 +39,13 @@ class Browser {
     if (r.status !== 302) throw new Error(`${url} → ${r.status}: ${((await r.text()).match(/class="err"[^>]*>([\s\S]*?)<\/div>/)?.[1] ?? '').replace(/\n/g, ' | ')}`);
     return r.headers.get('location')!;
   }
+  /** Opens a payment's review page and approves exactly what it shows. */
+  async approvePayment(paymentId: string) {
+    const page = await this.get(`/payments/${paymentId}`);
+    const reviewed = page.text.match(/name="reviewed" value="([0-9a-f]{64})"/)?.[1];
+    expect(reviewed, 'the review page carries what was reviewed').toBeTruthy();
+    return this.post(`/payments/${paymentId}/approve`, { reviewed: reviewed! });
+  }
   /** Posts a form and returns the error message shown. */
   async refused(url: string, form: Record<string, string> = {}) {
     const r = await this.post(url, form);
@@ -176,7 +183,11 @@ describe('admin interface: Milestone 1 scenario by hand', () => {
     // Payment is refused at approval while any payee's bank details are unverified.
     await pat.submit(`/events/${eventId}/payment`, { paymentDate: '2026-12-12' });
     const { id: first } = await one<{ id: string }>(`SELECT id FROM payment_batch WHERE fund_event_id = $1`, [eventId]);
-    expect(await alex.refused(`/payments/${first}/approve`)).toMatch(/not verified/);
+    const firstReview = await alex.get(`/payments/${first}`);
+    expect(firstReview.text).toContain('Not verified: Admin Investor A Pty Ltd');
+    const refusedPay = await alex.approvePayment(first);
+    expect(refusedPay.status).toBe(400);
+    expect(await refusedPay.text()).toMatch(/not verified/);
     await alex.submit(`/payments/${first}/reject`, { reason: 'Bank details not yet verified' });
     for (const inv of ['A', 'B', 'C', 'D', 'E']) {
       const { id } = await one<{ id: string }>('SELECT id FROM investor_entity WHERE legal_name = $1', [`Admin Investor ${inv} Pty Ltd`]);
@@ -185,8 +196,12 @@ describe('admin interface: Milestone 1 scenario by hand', () => {
     }
     await pat.submit(`/events/${eventId}/payment`, { paymentDate: '2026-12-12' });
     const { id: paymentId } = await one<{ id: string }>(`SELECT id FROM payment_batch WHERE fund_event_id = $1 AND status = 'requested'`, [eventId]);
-    expect(await pat.refused(`/payments/${paymentId}/approve`)).toMatch(/approve|prepar|request/i);
-    await alex.submit(`/payments/${paymentId}/approve`);
+    expect(await pat.refused(`/payments/${paymentId}/approve`, { reviewed: 'x' })).toMatch(/approve|prepar|request/i);
+    const review = await alex.get(`/payments/${paymentId}`);
+    expect(review.text).toContain('91000001');     // Investor A's account number, in full
+    expect(review.text).toContain('$150,000.00');  // and what A is being paid
+    expect((await alex.approvePayment(paymentId)).status).toBe(302);
+    expect((await alex.get(`/payments/${paymentId}`)).text).toContain('Paid to (as approved)');
   });
 
   it('step 3: quarter-end close per vehicle — a wrong bank balance fails and posts nothing; correct inputs lock the period', async () => {
@@ -243,6 +258,32 @@ describe('admin interface: Milestone 1 scenario by hand', () => {
     expect(await pat.refused(`/ledger-requests/${reopen}/approve`)).toMatch(/someone else/);
     await alex.submit(`/ledger-requests/${reopen}/approve`);
     expect((await one<{ status: string }>('SELECT status FROM period WHERE id = $1', [pid])).status).toBe('open');
+  });
+
+  it('approvals happen only on review pages that show everything being approved', async () => {
+    // The work queue offers Review, never a one-click approval.
+    const { id: entityId } = await one<{ id: string }>("SELECT id FROM investor_entity WHERE legal_name = 'Admin Investor B Pty Ltd'");
+    await pat.submit('/registry/new/entity-update', { entityId, bankName: 'Admin Investor B Pty Ltd', bsb: '062-000', accountNumber: '77778888' });
+    const { id: change } = await one<{ id: string }>(`SELECT id FROM change_request WHERE status = 'pending' ORDER BY prepared_at DESC LIMIT 1`);
+    const queue = await alex.get('/');
+    expect(queue.text).toContain(`href="/registry/${change}"`);
+    expect(queue.text).not.toContain('action="/registry/');
+    // The review shows what is on file now against what is proposed, and warns that verification will be cleared.
+    const review = await alex.get(`/registry/${change}`);
+    expect(review.text).toContain('91000002');
+    expect(review.text).toContain('77778888');
+    expect(review.text).toContain('clears the current verification');
+    await alex.submit(`/registry/${change}/reject`, { reason: 'Not requested by the investor' });
+
+    // A manual journal's review shows every line.
+    const acct = async (role: string) => (await one<{ id: string }>('SELECT id FROM account WHERE vehicle_id = $1 AND role = $2', [v.TB, role])).id;
+    const req = await pat.submit(`/vehicles/${v.TB}/journals`, { date: '2027-01-05', description: 'Audit fee accrual',
+      account0: await acct('fund_expenses'), debit0: '12,345.67', memo0: 'FY27 audit', account1: await acct('cash'), credit1: '12,345.67' });
+    const jr = await alex.get(req);
+    expect(jr.text).toContain('5100 Fund expenses');
+    expect(jr.text).toContain('$12,345.67');
+    expect(jr.text).toContain('FY27 audit');
+    await alex.submit(`${req}/reject`, { reason: 'Test only' });
   });
 
   it('refused actions are listed for review', async () => {

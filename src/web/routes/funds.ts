@@ -6,7 +6,7 @@ import { issueDistributionNotices } from '../../documents/distribution-notice.js
 import { sha256 } from '../../documents/store.js';
 import { postCapitalCall } from '../../engines/post-call.js';
 import {
-  approveDistributionPayment, postDistribution, rejectDistributionPayment, requestDistributionPayment,
+  approveDistributionPayment, paidTo, paymentPayees, postDistribution, rejectDistributionPayment, requestDistributionPayment,
 } from '../../engines/post-distribution.js';
 import { approveReceipts, recordReceipts, rejectReceipts } from '../../engines/receipts.js';
 import {
@@ -234,7 +234,7 @@ fundRoutes.get('/events/:id', async (c) => {
       <h2>Payment</h2>
       ${table(['Pay on', 'Status', 'Requested by', 'Decided by', ''], payments.map((p) => html`<tr><td>${au(p.payment_date)}</td><td>${badge(p.status)}${p.rejection_reason ? html`<br><span class="muted">${p.rejection_reason}</span>` : ''}</td>
         <td>${p.requester}</td><td>${p.decider ?? ''}</td>
-        <td>${p.status === 'requested' && p.requested_by !== me.id ? html`<div class="actions">${postButton(`/payments/${p.id}/approve`, 'Approve payment', { tone: 'primary', confirm: 'Approve and record this payment?' })}${rejectForm(`/payments/${p.id}/reject`)}</div>` : ''}</td></tr>`), 'No payment requested yet.')}
+        <td><a href="/payments/${p.id}">${p.status === 'requested' && p.requested_by !== me.id ? 'Review and approve' : 'View payees'}</a></td></tr>`), 'No payment requested yet.')}
       ${payments.some((p) => p.status !== 'rejected') ? '' : html`<form method="post" action="/events/${id}/payment" class="inline card">
         <label>Payment date <input type="date" name="paymentDate" required></label><button class="primary">Request payment</button>
         <span class="muted">Approval is refused unless every payee's bank details are verified.</span></form>`}` : ''}
@@ -314,19 +314,57 @@ fundRoutes.post('/receipts/:id/reject', async (c) => {
 // --- Distribution payments ----------------------------------------------------------------------------
 fundRoutes.post('/events/:id/payment', async (c) => {
   const b = await c.req.parseBody();
-  await requestDistributionPayment(c.get('deps').pool, { actor: c.get('user').id, eventId: c.req.param('id'), paymentDate: str(b.paymentDate) });
-  return c.redirect(`/events/${c.req.param('id')}`);
+  const paymentId = await requestDistributionPayment(c.get('deps').pool, { actor: c.get('user').id, eventId: c.req.param('id'), paymentDate: str(b.paymentDate) });
+  return c.redirect(`/payments/${paymentId}`);
 });
-const paymentEvent = async (c: { get: (k: 'deps') => Env['Variables']['deps'] }, id: string) =>
-  (await c.get('deps').pool.query<{ fund_event_id: string }>('SELECT fund_event_id FROM payment_batch WHERE id = $1', [id])).rows[0]?.fund_event_id;
+
+// Review a payment: every payee, amount and the exact bank account it would go to. Approval is tied to what is shown.
+fundRoutes.get('/payments/:id', async (c) => {
+  const { pool } = c.get('deps');
+  const me = c.get('user');
+  const id = c.req.param('id');
+  const pb = (await pool.query<{ fund_event_id: string; description: string | null; payment_date: string; status: string; requested_by: string; requester: string; requested_at: Date; decider: string | null; decided_at: Date | null; rejection_reason: string | null }>(
+    `SELECT pb.fund_event_id, fe.description, to_char(pb.payment_date, 'YYYY-MM-DD') AS payment_date, pb.status, pb.requested_by, r.name AS requester, pb.requested_at,
+            d.name AS decider, pb.decided_at, pb.rejection_reason
+     FROM payment_batch pb JOIN fund_event fe ON fe.id = pb.fund_event_id JOIN app_user r ON r.id = pb.requested_by LEFT JOIN app_user d ON d.id = pb.decided_by
+     WHERE pb.id = $1`, [id])).rows[0];
+  if (!pb) return c.notFound();
+  const head = html`<p><a href="/events/${pb.fund_event_id}">${pb.description || 'Distribution'}</a> · ${badge(pb.status)} · Pay on ${au(pb.payment_date)}
+    · Requested by ${pb.requester} ${auTime(pb.requested_at)}${pb.decider ? ` · Decided by ${pb.decider} ${auTime(pb.decided_at)}` : ''}</p>
+    ${pb.rejection_reason ? html`<div class="warn">Rejected: ${pb.rejection_reason}</div>` : ''}`;
+  if (pb.status === 'paid') {
+    const rows = await paidTo(pool, id);
+    const total = rows.reduce((t, r) => t + BigInt(r.amount_cents), 0n);
+    return c.html(layout(me, 'Distribution payment', html`${head}
+      <h2>Paid to (as approved)</h2>
+      ${table(['Investor', 'Vehicle', 'Amount', 'Bank account name', 'BSB', 'Account number'], [...rows.map((r) => html`<tr><td>${r.legal_name}</td><td>${r.code}</td>
+        <td class="num">${aud(r.amount_cents)}</td><td>${r.bank_account_name}</td><td>${r.bsb}</td><td>${r.bank_account_number}</td></tr>`),
+        html`<tr class="total"><td>Total</td><td></td><td class="num">${aud(total)}</td><td></td><td></td><td></td></tr>`])}`));
+  }
+  const { payees, fingerprint } = await paymentPayees(pool, id);
+  const total = payees.reduce((t, p) => t + p.amountCents, 0n);
+  const unverified = payees.filter((p) => !p.verified);
+  return c.html(layout(me, 'Review distribution payment', html`${head}
+    <h2>Payees</h2>
+    ${table(['Investor', 'Vehicle', 'Amount', 'Bank account name', 'BSB', 'Account number', 'Verified'], [...payees.map((p) => html`<tr><td>${p.legalName}</td><td>${p.vehicleCode}</td>
+      <td class="num">${aud(p.amountCents)}</td><td>${p.accountName ?? ''}</td><td>${p.bsb ?? ''}</td><td>${p.accountNumber ?? ''}</td><td>${p.verified ? badge('approved') : badge('failed')}</td></tr>`),
+      html`<tr class="total"><td>Total</td><td></td><td class="num">${aud(total)}</td><td></td><td></td><td></td><td></td></tr>`])}
+    ${unverified.length ? html`<div class="err">Not verified: ${[...new Set(unverified.map((p) => p.legalName))].join(', ')}. Approval will be refused.</div>` : ''}
+    ${pb.status === 'requested' ? (pb.requested_by === me.id ? html`<p class="muted">You requested this payment. Someone else must review and approve it.</p>` : html`
+      <p class="muted">Approving pays exactly these amounts to exactly these accounts. If anything above changes before you approve, approval is refused and you must review again.</p>
+      <div class="actions"><form method="post" action="/payments/${id}/approve" class="inline" onsubmit="return confirm('Approve and record this payment?')">
+        <input type="hidden" name="reviewed" value="${fingerprint}"><button class="primary">Approve payment</button></form>${rejectForm(`/payments/${id}/reject`)}</div>`) : ''}`));
+});
+
 fundRoutes.post('/payments/:id/approve', async (c) => {
-  await approveDistributionPayment(c.get('deps').pool, { actor: c.get('user').id, paymentId: c.req.param('id') });
-  return c.redirect(`/events/${await paymentEvent(c, c.req.param('id'))}`);
+  const b = await c.req.parseBody();
+  await approveDistributionPayment(c.get('deps').pool, { actor: c.get('user').id, paymentId: c.req.param('id'), reviewedFingerprint: str(b.reviewed) });
+  return c.redirect(`/payments/${c.req.param('id')}`);
 });
 fundRoutes.post('/payments/:id/reject', async (c) => {
   const b = await c.req.parseBody();
   await rejectDistributionPayment(c.get('deps').pool, { actor: c.get('user').id, paymentId: c.req.param('id'), reason: str(b.reason) });
-  return c.redirect(`/events/${await paymentEvent(c, c.req.param('id'))}`);
+  return c.redirect(`/payments/${c.req.param('id')}`);
 });
 
 // --- Documents ----------------------------------------------------------------------------------------

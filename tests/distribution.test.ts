@@ -3,10 +3,12 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type pg from 'pg';
+import { withActor } from '../src/db/actor.js';
 import { DistributionEngineError, proposeDistribution } from '../src/engines/distribution.js';
 import { postCapitalCall } from '../src/engines/post-call.js';
 import {
   approveDistributionPayment, postDistribution, rejectDistributionPayment, requestDistributionPayment,
+  paidTo, paymentPayees,
 } from '../src/engines/post-distribution.js';
 import { approve, createDraft, submitForApproval, type ComponentInput, type EventType } from '../src/events/fund-events.js';
 import { buildDistributionNotices, issueDistributionNotices } from '../src/documents/distribution-notice.js';
@@ -93,8 +95,8 @@ describe('distribution posting, payment and notices', () => {
 
   it('payment needs a second person and verified bank details for every payee', async () => {
     const paymentId = await requestDistributionPayment(pool, { actor: f.preparer, eventId, paymentDate: '2026-12-12' });
-    await expect(approveDistributionPayment(pool, { actor: f.preparer, paymentId })).rejects.toThrow('someone else must approve');
-    await expect(approveDistributionPayment(pool, { actor: f.approver, paymentId }))
+    await expect(approveDistributionPayment(pool, { actor: f.preparer, paymentId, reviewedFingerprint: (await paymentPayees(pool, paymentId)).fingerprint })).rejects.toThrow('someone else must approve');
+    await expect(approveDistributionPayment(pool, { actor: f.approver, paymentId, reviewedFingerprint: (await paymentPayees(pool, paymentId)).fingerprint }))
       .rejects.toThrow('bank details are not verified for Investor P Pty Ltd, Investor Q Pty Ltd');
     const cash = async () => (await trialBalance(pool, f.vehicles.LP.id, '2026-12-31')).rows.find((x) => x.role === 'cash')!.balanceCents;
     expect(await cash()).toBe(0n); // nothing was paid
@@ -106,14 +108,46 @@ describe('distribution posting, payment and notices', () => {
       });
       await viaRegistry(pool, f.preparer, f.approver, { kind: 'verify_banking', investorEntityId: ent, method: 'phone_callback' });
     }
-    const paid = await approveDistributionPayment(pool, { actor: f.approver, paymentId });
+    const paid = await approveDistributionPayment(pool, { actor: f.approver, paymentId, reviewedFingerprint: (await paymentPayees(pool, paymentId)).fingerprint });
     expect(paid.totalCents).toBe(108_000_00n);
     expect(await cash()).toBe(-108_000_00n); // call receipts are recorded in a later step
     const payable = (await trialBalance(pool, f.vehicles.LP.id, '2026-12-31')).rows.find((x) => x.role === 'distributions_payable')!;
     expect(payable.balanceCents).toBe(0n);
-    await expect(approveDistributionPayment(pool, { actor: f.approver, paymentId })).rejects.toThrow('already been paid');
+    await expect(approveDistributionPayment(pool, { actor: f.approver, paymentId, reviewedFingerprint: (await paymentPayees(pool, paymentId)).fingerprint })).rejects.toThrow('already been paid');
     await expect(requestDistributionPayment(pool, { actor: f.preparer, eventId, paymentDate: '2026-12-13' }))
       .rejects.toThrow(/payment_batch_one_live_per_event/);
+  });
+
+  it('a payment is approved exactly as reviewed, and records the account each payee was paid to', async () => {
+    const g = await createTestFund(pool, [{ investor: 'R', amountCents: 100_000_00n }]);
+    const ent = (await pool.query('SELECT investor_entity_id FROM commitment WHERE id = $1', [g.commitments.R])).rows[0].investor_entity_id;
+    const setBank = async (accountNumber: string) => {
+      await viaRegistry(pool, g.preparer, g.approver, { kind: 'update_investor_entity', investorEntityId: ent, bank: { accountName: 'Investor R Pty Ltd', bsb: '062-000', accountNumber } });
+      await viaRegistry(pool, g.preparer, g.approver, { kind: 'verify_banking', investorEntityId: ent, method: 'phone_callback' });
+    };
+    await setBank('11112222');
+    const call = await createDraft(pool, { actor: g.preparer, fundId: g.fundId, eventType: 'capital_call', eventDate: '2026-11-01',
+      components: [{ vehicleId: g.vehicles.LP.id, amounts: [{ purpose: 'investment', amountCents: 50_000_00n }] }] });
+    await submitForApproval(pool, { actor: g.preparer, eventId: call });
+    await approve(pool, { actor: g.approver, eventId: call });
+    await postCapitalCall(pool, { actor: g.approver, eventId: call });
+    const dist = await createDraft(pool, { actor: g.preparer, fundId: g.fundId, eventType: 'distribution', eventDate: '2026-12-10',
+      components: [{ vehicleId: g.vehicles.LP.id, amounts: [{ purpose: 'income', amountCents: 1_000_00n }] }] });
+    await submitForApproval(pool, { actor: g.preparer, eventId: dist });
+    await approve(pool, { actor: g.approver, eventId: dist });
+    await postDistribution(pool, { actor: g.approver, eventId: dist });
+    const paymentId = await requestDistributionPayment(pool, { actor: g.preparer, eventId: dist, paymentDate: '2026-12-12' });
+
+    // Alex reviews: $1,000.00 to account 11112222. Before approving, the account is changed (and properly re-verified).
+    const reviewed = await paymentPayees(pool, paymentId);
+    expect(reviewed.payees.map((p) => [p.accountNumber, p.amountCents])).toEqual([['11112222', 1_000_00n]]);
+    await setBank('33334444');
+    await expect(approveDistributionPayment(pool, { actor: g.approver, paymentId, reviewedFingerprint: reviewed.fingerprint }))
+      .rejects.toThrow('changed since you reviewed this payment');
+    // Reviewed again, it goes through, and the account actually paid is on record permanently.
+    await approveDistributionPayment(pool, { actor: g.approver, paymentId, reviewedFingerprint: (await paymentPayees(pool, paymentId)).fingerprint });
+    expect((await paidTo(pool, paymentId)).map((p) => [p.bank_account_number, p.amount_cents])).toEqual([['33334444', '100000']]);
+    await expect(withActor(pool, g.approver, (c) => c.query('UPDATE payment_payee SET bank_account_number = $1', ['99999999']))).rejects.toThrow();
   });
 
   it('a rejected payment needs a reason', async () => {

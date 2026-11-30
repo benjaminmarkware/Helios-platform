@@ -1,7 +1,8 @@
 import { Hono, type Context } from 'hono';
 import { html } from 'hono/html';
 import { approveChange, proposeChange, rejectChange, type BankDetails, type Change, type VehicleType } from '../../registry/changes.js';
-import { au, auTime, badge, layout, postButton, rejectForm, table, UserError, type Env } from '../ui.js';
+import { parseDollars } from '../../money.js';
+import { au, auTime, aud, badge, layout, postButton, rejectForm, table, UserError, type Env } from '../ui.js';
 
 export const registryRoutes = new Hono<Env>();
 
@@ -41,22 +42,102 @@ registryRoutes.get('/registry', async (c) => {
     </div>
     <h2>Pending (${pending.length})</h2>
     ${table(['Change', 'Prepared by', 'When', ''], pending.map((r) => html`<tr id="${r.id}"><td>${r.summary}</td><td>${r.preparer}</td><td>${auTime(r.prepared_at)}</td>
-      <td>${r.prepared_by === me.id ? html`<span class="muted">Needs another person</span>`
-        : html`<div class="actions">${postButton(`/registry/${r.id}/approve`, 'Approve', { tone: 'primary' })}${rejectForm(`/registry/${r.id}/reject`)}</div>`}</td></tr>`))}
+      <td><a href="/registry/${r.id}">${r.prepared_by === me.id ? 'View' : 'Review and approve'}</a></td></tr>`))}
     <h2>Recently decided</h2>
-    ${table(['Change', 'Status', 'Prepared by', 'Decided by', 'When'], decided.map((r) => html`<tr><td>${r.summary}${r.rejection_reason ? html`<br><span class="muted">Reason: ${r.rejection_reason}</span>` : ''}</td>
+    ${table(['Change', 'Status', 'Prepared by', 'Decided by', 'When'], decided.map((r) => html`<tr><td><a href="/registry/${r.id}">${r.summary}</a>${r.rejection_reason ? html`<br><span class="muted">Reason: ${r.rejection_reason}</span>` : ''}</td>
       <td>${badge(r.status)}</td><td>${r.preparer}</td><td>${r.decider ?? ''}</td><td>${auTime(r.decided_at)}</td></tr>`))}`));
+});
+
+// --- Review a change: everything being approved, as entered --------------------------------------------
+const field = (label: string, value: unknown) => html`<tr><th style="width:240px">${label}</th><td>${value === undefined || value === null || value === '' ? html`<span class="muted">—</span>` : String(value)}</td></tr>`;
+const bankText = (b?: BankDetails | null) => (b ? `${b.accountName} · BSB ${b.bsb} · account ${b.accountNumber}` : '');
+
+registryRoutes.get('/registry/:id', async (c) => {
+  const { pool } = c.get('deps');
+  const me = c.get('user');
+  const r = (await pool.query<{
+    id: string; kind: string; payload: Change; summary: string; status: string; prepared_by: string; preparer: string; prepared_at: Date;
+    decider: string | null; decided_at: Date | null; rejection_reason: string | null;
+  }>(`SELECT cr.id, cr.kind, cr.payload, cr.summary, cr.status, cr.prepared_by, p.name AS preparer, cr.prepared_at, d.name AS decider, cr.decided_at, cr.rejection_reason
+      FROM change_request cr JOIN app_user p ON p.id = cr.prepared_by LEFT JOIN app_user d ON d.id = cr.decided_by WHERE cr.id = $1`, [c.req.param('id')])).rows[0];
+  if (!r) return c.notFound();
+  const ch = r.payload;
+  const entity = async (id: string) => (await pool.query<{ legal_name: string; investor: string; kyc_status: string; bank_account_name: string | null; bsb: string | null; bank_account_number: string | null; banking_verified: boolean }>(
+    `SELECT ie.legal_name, i.name AS investor, ie.kyc_status, ie.bank_account_name, ie.bsb, ie.bank_account_number, ie.banking_verified
+     FROM investor_entity ie JOIN investor i ON i.id = ie.investor_id WHERE ie.id = $1`, [id])).rows[0];
+  let body: ReturnType<typeof html>;
+  switch (ch.kind) {
+    case 'create_client':
+      body = html`<table>${field('Client name', ch.name)}${field('ABN', ch.abn)}</table>`;
+      break;
+    case 'create_fund': {
+      const client = (await pool.query<{ name: string }>('SELECT name FROM client WHERE id = $1', [ch.clientId])).rows[0];
+      body = html`<table>${field('Client', client?.name)}${field('Fund name', ch.name)}${field('Vintage', ch.vintage)}${field('Test fund', ch.isTest ? 'Yes (test data only)' : 'No')}
+        ${field('First accounting period', `${au(ch.firstPeriod.startDate)} to ${au(ch.firstPeriod.endDate)}`)}</table>
+        <h2>Vehicles</h2>${table(['Code', 'Name', 'Type', 'Basis', 'Bank account name', 'BSB', 'Account number'], ch.vehicles.map((v) => html`<tr><td>${v.code}</td><td>${v.name}</td>
+          <td>${v.vehicleType}</td><td>${v.accountingBasis}</td><td>${v.bank?.accountName ?? ''}</td><td>${v.bank?.bsb ?? ''}</td><td>${v.bank?.accountNumber ?? ''}</td></tr>`))}`;
+      break;
+    }
+    case 'create_investor':
+      body = html`<table>${field('Investor name', ch.name)}</table><h2>Legal entities</h2>
+        ${table(['Legal entity name', 'KYC status', 'Bank account name', 'BSB', 'Account number'], ch.entities.map((e) => html`<tr><td>${e.legalName}</td><td>${e.kycStatus ?? 'pending'}</td>
+          <td>${e.bank?.accountName ?? ''}</td><td>${e.bank?.bsb ?? ''}</td><td>${e.bank?.accountNumber ?? ''}</td></tr>`))}
+        ${ch.entities.some((e) => e.bank) ? html`<p class="muted">New bank details start unverified. They must be verified separately before any payment.</p>` : ''}`;
+      break;
+    case 'update_investor_entity': {
+      const e = await entity(ch.investorEntityId);
+      const row = (label: string, now: string | null | undefined, proposed: string | undefined) => {
+        const changed = proposed !== undefined && proposed !== (now ?? '');
+        return html`<tr><th style="width:200px">${label}</th><td>${now || html`<span class="muted">—</span>`}</td>
+          <td>${proposed === undefined ? html`<span class="muted">no change</span>` : changed ? html`<strong>${proposed}</strong> ${badge('changed')}` : proposed}</td></tr>`;
+      };
+      const bankChanges = !!ch.bank && (ch.bank.accountName !== e?.bank_account_name || ch.bank.bsb !== e?.bsb || ch.bank.accountNumber !== e?.bank_account_number);
+      body = html`<table>${field('Investor entity', e ? `${e.legal_name} (${e.investor})` : ch.investorEntityId)}</table>
+        <table><thead><tr><th></th><th>On file now</th><th>Proposed</th></tr></thead><tbody>
+        ${row('KYC status', e?.kyc_status, ch.kycStatus)}
+        ${row('Bank account name', e?.bank_account_name, ch.bank?.accountName)}
+        ${row('BSB', e?.bsb, ch.bank?.bsb)}
+        ${row('Account number', e?.bank_account_number, ch.bank?.accountNumber)}</tbody></table>
+        ${bankChanges ? html`<div class="warn">This changes the bank account. Approving it clears the current verification. No payment can go to the new account until it is verified separately, for example by phone call-back to a number already on file.</div>` : ''}`;
+      break;
+    }
+    case 'verify_banking': {
+      const e = await entity(ch.investorEntityId);
+      const x = ch.expected;
+      const same = !!x && x.accountName === e?.bank_account_name && x.bsb === e?.bsb && x.accountNumber === e?.bank_account_number;
+      body = html`<table>${field('Investor entity', e ? `${e.legal_name} (${e.investor})` : ch.investorEntityId)}
+        ${field('Account being verified', bankText(x))}${field('Verified by', ch.method.replace(/_/g, ' '))}
+        ${field('On file now', bankText(e && e.bsb ? { accountName: e.bank_account_name ?? '', bsb: e.bsb, accountNumber: e.bank_account_number ?? '' } : null))}</table>
+        ${r.status === 'pending' && !same ? html`<div class="err">The bank details on file have changed since this request was made. Approval will be refused; reject it and verify the details now on file.</div>` : ''}
+        <p class="muted">Approving confirms these exact details were checked with the investor. If they change later, verification is cleared automatically.</p>`;
+      break;
+    }
+    case 'create_commitment': {
+      const fund = (await pool.query<{ name: string }>('SELECT name FROM fund WHERE id = $1', [ch.fundId])).rows[0];
+      const e = await entity(ch.investorEntityId);
+      body = html`<table>${field('Fund', fund?.name)}${field('Investor entity', e ? `${e.legal_name} (${e.investor})` : ch.investorEntityId)}
+        ${field('KYC status', e?.kyc_status)}${field('Commitment', aud(parseDollars(ch.amount)))}${field('Close date', au(ch.closeDate))}</table>
+        ${e && e.kyc_status !== 'approved' ? html`<div class="warn">KYC is not approved for this entity. Approval will be refused until it is.</div>` : ''}`;
+      break;
+    }
+  }
+  return c.html(layout(me, `Registry change: ${r.summary}`, html`
+    <p><a href="/registry">Registry</a> · ${badge(r.status)} · Prepared by ${r.preparer} ${auTime(r.prepared_at)}${r.decider ? ` · Decided by ${r.decider} ${auTime(r.decided_at)}` : ''}</p>
+    ${r.rejection_reason ? html`<div class="warn">Rejected: ${r.rejection_reason}</div>` : ''}
+    <div class="card">${body}</div>
+    ${r.status === 'pending' ? (r.prepared_by === me.id ? html`<p class="muted">You prepared this. Someone else must review and approve it.</p>`
+      : html`<div class="actions">${postButton(`/registry/${r.id}/approve`, 'Approve this change', { tone: 'primary' })}${rejectForm(`/registry/${r.id}/reject`)}</div>`) : ''}`));
 });
 
 registryRoutes.post('/registry/:id/approve', async (c) => {
   await approveChange(c.get('deps').pool, { actor: c.get('user').id, changeId: c.req.param('id') });
-  return c.redirect('/registry');
+  return c.redirect(`/registry/${c.req.param('id')}`);
 });
 
 registryRoutes.post('/registry/:id/reject', async (c) => {
   const b = await c.req.parseBody();
   await rejectChange(c.get('deps').pool, { actor: c.get('user').id, changeId: c.req.param('id'), reason: str(b.reason) });
-  return c.redirect('/registry');
+  return c.redirect(`/registry/${c.req.param('id')}`);
 });
 
 async function propose(c: Context<Env>, change: Change) {
@@ -179,12 +260,16 @@ registryRoutes.post('/registry/new/commitment', async (c) => {
 // --- Investors list -----------------------------------------------------------------------------------
 registryRoutes.get('/investors', async (c) => {
   const { rows } = await c.get('deps').pool.query<{
-    investor: string; legal_name: string; kyc_status: string; banking_verified: boolean; bank_account_number: string | null; created_at: Date;
-  }>(`SELECT i.name AS investor, ie.legal_name, ie.kyc_status, ie.banking_verified, ie.bank_account_number, ie.created_at
-      FROM investor_entity ie JOIN investor i ON i.id = ie.investor_id ORDER BY i.name, ie.legal_name`);
+    investor: string; legal_name: string; kyc_status: string; bank_account_name: string | null; bsb: string | null; bank_account_number: string | null;
+    banking_verified: boolean; banking_verification_method: string | null; banking_verified_at: Date | null; verifier: string | null; created_at: Date;
+  }>(`SELECT i.name AS investor, ie.legal_name, ie.kyc_status, ie.bank_account_name, ie.bsb, ie.bank_account_number,
+             ie.banking_verified, ie.banking_verification_method, ie.banking_verified_at, u.name AS verifier, ie.created_at
+      FROM investor_entity ie JOIN investor i ON i.id = ie.investor_id LEFT JOIN app_user u ON u.id = ie.banking_verified_by
+      ORDER BY i.name, ie.legal_name`);
   return c.html(layout(c.get('user'), 'Investors', html`
     <p><a href="/registry/new/investor">New investor</a> · <a href="/registry/new/entity-update">Update KYC / bank</a> · <a href="/registry/new/verify-banking">Verify bank details</a></p>
-    ${table(['Investor', 'Legal entity', 'KYC', 'Bank account', 'Bank verified', 'Added'], rows.map((r) => html`<tr><td>${r.investor}</td><td>${r.legal_name}</td>
-      <td>${badge(r.kyc_status === 'approved' ? 'approved' : r.kyc_status)}</td><td>${r.bank_account_number ? `ending ${r.bank_account_number.slice(-3)}` : html`<span class="muted">none</span>`}</td>
-      <td>${r.banking_verified ? badge('approved') : badge('pending')}</td><td>${au(r.created_at)}</td></tr>`))}`));
+    ${table(['Investor', 'Legal entity', 'KYC', 'Bank account name', 'BSB', 'Account number', 'Bank verified', 'Added'], rows.map((r) => html`<tr><td>${r.investor}</td><td>${r.legal_name}</td>
+      <td>${badge(r.kyc_status)}</td><td>${r.bank_account_name ?? ''}</td><td>${r.bsb ?? ''}</td><td>${r.bank_account_number ?? ''}</td>
+      <td>${r.banking_verified ? html`${badge('approved')}<br><span class="muted">${(r.banking_verification_method ?? '').replace(/_/g, ' ')}, ${r.verifier ?? ''}, ${auTime(r.banking_verified_at)}</span>`
+        : r.bsb ? badge('pending') : html`<span class="muted">no details</span>`}</td><td>${au(r.created_at)}</td></tr>`))}`));
 });

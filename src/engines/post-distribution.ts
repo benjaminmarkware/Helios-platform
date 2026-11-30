@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type pg from 'pg';
 import { withActor, logRefusals } from '../db/actor.js';
 import { insertJournals, type JournalProposal, type LineProposal } from '../ledger/post.js';
@@ -151,13 +152,73 @@ export async function requestDistributionPayment(
   });
 }
 
+export interface Payee {
+  investorEntityId: string;
+  legalName: string;
+  vehicleId: string;
+  vehicleCode: string;
+  amountCents: Cents;
+  accountName: string | null;
+  bsb: string | null;
+  accountNumber: string | null;
+  verified: boolean;
+}
+
+async function loadPayees(db: pg.Pool | pg.PoolClient, eventId: string): Promise<Payee[]> {
+  return (await db.query<{
+    entity_id: string; legal_name: string; vehicle_id: string; code: string; amount_cents: string;
+    bank_account_name: string | null; bsb: string | null; bank_account_number: string | null; banking_verified: boolean;
+  }>(
+    `SELECT ie.id AS entity_id, ie.legal_name, v.id AS vehicle_id, v.code, il.amount_cents::text,
+            ie.bank_account_name, ie.bsb, ie.bank_account_number, ie.banking_verified
+     FROM investor_line il
+     JOIN event_component ec ON ec.id = il.component_id
+     JOIN vehicle v ON v.id = ec.vehicle_id
+     JOIN position p ON p.id = il.position_id
+     JOIN commitment cm ON cm.id = p.commitment_id
+     JOIN investor_entity ie ON ie.id = cm.investor_entity_id
+     WHERE ec.fund_event_id = $1
+     ORDER BY ie.legal_name, v.code`, [eventId])).rows.map((r) => ({
+    investorEntityId: r.entity_id, legalName: r.legal_name, vehicleId: r.vehicle_id, vehicleCode: r.code,
+    amountCents: BigInt(r.amount_cents), accountName: r.bank_account_name, bsb: r.bsb, accountNumber: r.bank_account_number,
+    verified: r.banking_verified,
+  }));
+}
+
+/** A fingerprint of exactly what an approver is shown: every payee, amount, bank account and verification status. */
+function fingerprintPayees(payees: Payee[]): string {
+  const canonical = payees.map((p) => [p.investorEntityId, p.vehicleId, p.amountCents.toString(), p.accountName, p.bsb, p.accountNumber, p.verified]);
+  return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
+}
+
+/**
+ * Who a payment would pay, how much, and to which bank account, with a fingerprint of all of it. The approver is shown
+ * this and approves against the fingerprint, so a payment can only be approved exactly as it was reviewed.
+ */
+export async function paymentPayees(db: pg.Pool | pg.PoolClient, paymentId: string): Promise<{ payees: Payee[]; fingerprint: string }> {
+  const pb = (await db.query<{ fund_event_id: string }>('SELECT fund_event_id FROM payment_batch WHERE id = $1', [paymentId])).rows[0];
+  if (!pb) throw new FundEventError('not_found', 'Payment request not found.');
+  const payees = await loadPayees(db, pb.fund_event_id);
+  return { payees, fingerprint: fingerprintPayees(payees) };
+}
+
+/** The bank account each payee was actually paid to, as recorded when the payment was approved. */
+export async function paidTo(db: pg.Pool | pg.PoolClient, paymentId: string) {
+  return (await db.query<{ legal_name: string; code: string; amount_cents: string; bank_account_name: string; bsb: string; bank_account_number: string }>(
+    `SELECT ie.legal_name, v.code, pp.amount_cents::text, pp.bank_account_name, pp.bsb, pp.bank_account_number
+     FROM payment_payee pp JOIN investor_entity ie ON ie.id = pp.investor_entity_id JOIN vehicle v ON v.id = pp.vehicle_id
+     WHERE pp.payment_batch_id = $1 ORDER BY ie.legal_name, v.code`, [paymentId])).rows;
+}
+
 /**
  * Approves a payment request and posts the payment journals (Dr Distributions payable / Cr Cash at bank, per vehicle),
- * all in one transaction. Refused if any payee's bank details are missing or unverified.
+ * all in one transaction. Refused if any payee's bank details are missing or unverified, or if anything the approver
+ * was shown (payees, amounts, bank accounts, verification) has changed since: `reviewedFingerprint` comes from
+ * paymentPayees(). Records the bank account each payee was paid to.
  */
 export async function approveDistributionPayment(
   pool: pg.Pool,
-  args: { actor: string; paymentId: string },
+  args: { actor: string; paymentId: string; reviewedFingerprint: string },
 ): Promise<{ journalIds: string[]; totalCents: Cents }> {
   return logRefusals(pool, args.actor, 'approveDistributionPayment', async () => {
     return withActor(pool, args.actor, async (c) => {
@@ -170,25 +231,19 @@ export async function approveDistributionPayment(
         throw new FundEventError('maker_checker', 'You requested this payment, so someone else must approve it.');
       }
 
-      const payees = (await c.query<{
-        legal_name: string; banking_verified: boolean; bsb: string | null; vehicle_id: string; code: string; amount_cents: string;
-      }>(
-        `SELECT ie.legal_name, ie.banking_verified, ie.bsb, v.id AS vehicle_id, v.code, il.amount_cents::text
-         FROM investor_line il
-         JOIN event_component ec ON ec.id = il.component_id
-         JOIN vehicle v ON v.id = ec.vehicle_id
-         JOIN position p ON p.id = il.position_id
-         JOIN commitment cm ON cm.id = p.commitment_id
-         JOIN investor_entity ie ON ie.id = cm.investor_entity_id
-         WHERE ec.fund_event_id = $1`, [pb.fund_event_id])).rows;
-      const unverified = [...new Set(payees.filter((p) => !p.banking_verified || !p.bsb).map((p) => p.legal_name))].sort();
+      const payees = await loadPayees(c, pb.fund_event_id);
+      const unverified = [...new Set(payees.filter((p) => !p.verified || !p.bsb || !p.accountNumber).map((p) => p.legalName))].sort();
       if (unverified.length) {
         throw new FundEventError('invalid_state',
           `Payment refused: bank details are not verified for ${unverified.join(', ')}. Verify them through the registry first.`);
       }
+      if (fingerprintPayees(payees) !== args.reviewedFingerprint) {
+        throw new FundEventError('changed_since_review',
+          'Payment refused: the payees, amounts or bank details have changed since you reviewed this payment. Review it again before approving.');
+      }
 
       const byVehicle = new Map<string, Cents>();
-      for (const p of payees) byVehicle.set(p.vehicle_id, (byVehicle.get(p.vehicle_id) ?? 0n) + BigInt(p.amount_cents));
+      for (const p of payees) byVehicle.set(p.vehicleId, (byVehicle.get(p.vehicleId) ?? 0n) + p.amountCents);
       const journals: JournalProposal[] = [];
       for (const [vehicleId, total] of byVehicle) {
         const acct = new Map((await c.query<{ role: string; id: string }>(
@@ -206,6 +261,12 @@ export async function approveDistributionPayment(
       const journalIds = await insertJournals(c, {
         actor: args.actor, preparedBy: pb.requested_by, approvedBy: args.actor, journals,
       });
+      for (const p of payees) {
+        await c.query(
+          `INSERT INTO payment_payee (payment_batch_id, investor_entity_id, vehicle_id, amount_cents, bank_account_name, bsb, bank_account_number)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          [pb.id, p.investorEntityId, p.vehicleId, p.amountCents.toString(), p.accountName, p.bsb, p.accountNumber]);
+      }
       await c.query("UPDATE payment_batch SET status = 'paid', decided_by = $2, decided_at = now() WHERE id = $1", [pb.id, args.actor]);
       return { journalIds, totalCents: [...byVehicle.values()].reduce((s, x) => s + x, 0n) };
     });
