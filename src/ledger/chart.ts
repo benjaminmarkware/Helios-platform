@@ -23,6 +23,9 @@ export type AccountRole =
   | 'interest_income'
   | 'other_income'
   | 'management_fees'
+  | 'management_fee_offsets'
+  | 'non_recoverable_gst'
+  | 'gst_receivable'
   | 'fund_expenses'
   | 'realised_gain'
   | 'unrealised_movement';
@@ -41,6 +44,7 @@ export const STANDARD_CHART: readonly AccountDef[] = [
   { code: '1000', name: 'Cash at bank', type: 'asset', role: 'cash', requiresPosition: false },
   { code: '1100', name: 'Capital call receivable', type: 'asset', role: 'call_receivable', requiresPosition: false },
   { code: '1150', name: 'Other receivables', type: 'asset', role: 'other_receivables', requiresPosition: false },
+  { code: '1160', name: 'GST receivable', type: 'asset', role: 'gst_receivable', requiresPosition: false },
   { code: '1200', name: 'Investments at cost', type: 'asset', role: 'investments_cost', requiresPosition: false },
   { code: '1210', name: 'Unrealised gain/(loss) on investments', type: 'asset', role: 'investments_unrealised', requiresPosition: false },
   { code: '2000', name: 'Distributions payable', type: 'liability', role: 'distributions_payable', requiresPosition: false },
@@ -59,8 +63,27 @@ export const STANDARD_CHART: readonly AccountDef[] = [
   { code: '4200', name: 'Realised gain/(loss)', type: 'income', role: 'realised_gain', requiresPosition: false },
   { code: '4300', name: 'Unrealised gain/(loss) movement', type: 'income', role: 'unrealised_movement', requiresPosition: false },
   { code: '5000', name: 'Management fees', type: 'expense', role: 'management_fees', requiresPosition: false },
+  { code: '5010', name: 'Management fee offsets', type: 'expense', role: 'management_fee_offsets', requiresPosition: false },
+  { code: '5020', name: 'Non-recoverable GST on management fees', type: 'expense', role: 'non_recoverable_gst', requiresPosition: false },
   { code: '5100', name: 'Fund expenses', type: 'expense', role: 'fund_expenses', requiresPosition: false },
 ];
+
+/**
+ * Adds any standard accounts a vehicle does not have yet (for vehicles created before the chart grew), inside the
+ * caller's transaction. Account writes are registry writes: call this only while applying an approved change.
+ * Returns the codes added.
+ */
+export async function addMissingStandardAccounts(client: pg.PoolClient, vehicleId: string): Promise<string[]> {
+  const have = new Set((await client.query<{ role: string }>('SELECT role FROM account WHERE vehicle_id = $1', [vehicleId])).rows.map((r) => r.role));
+  const added: string[] = [];
+  for (const a of STANDARD_CHART.filter((x) => !have.has(x.role))) {
+    await client.query(
+      `INSERT INTO account (vehicle_id, code, name, account_type, role, requires_position) VALUES ($1, $2, $3, $4, $5, $6)`,
+      [vehicleId, a.code, a.name, a.type, a.role, a.requiresPosition]);
+    added.push(`${a.code} ${a.name}`);
+  }
+  return added;
+}
 
 /** Creates the standard chart for a vehicle inside the caller's transaction. Returns account ids by role. */
 export async function createStandardChart(

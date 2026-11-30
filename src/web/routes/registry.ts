@@ -2,6 +2,7 @@ import { Hono, type Context } from 'hono';
 import { html } from 'hono/html';
 import { approveChange, feeTermsValues, proposeChange, rejectChange, type BankDetails, type Change, type VehicleType } from '../../registry/changes.js';
 import { FEE_TYPES, bpText, feeTermsAt, ppmText } from '../../fees/terms.js';
+import { STANDARD_CHART } from '../../ledger/chart.js';
 import { parseDollars } from '../../money.js';
 import { au, auTime, aud, badge, layout, postButton, rejectForm, table, UserError, type Env } from '../ui.js';
 
@@ -119,6 +120,17 @@ registryRoutes.get('/registry/:id', async (c) => {
       body = html`<table>${field('Fund', fund?.name)}${field('Investor entity', e ? `${e.legal_name} (${e.investor})` : ch.investorEntityId)}
         ${field('KYC status', e?.kyc_status)}${field('Commitment', aud(parseDollars(ch.amount)))}${field('Close date', au(ch.closeDate))}</table>
         ${e && e.kyc_status !== 'approved' ? html`<div class="warn">KYC is not approved for this entity. Approval will be refused until it is.</div>` : ''}`;
+      break;
+    }
+    case 'add_standard_accounts': {
+      const fund = (await pool.query<{ name: string }>('SELECT name FROM fund WHERE id = $1', [ch.fundId])).rows[0];
+      const missing = (await pool.query<{ code: string; role: string }>(
+        `SELECT v.code, r.role FROM vehicle v CROSS JOIN unnest($2::text[]) AS r(role)
+         WHERE v.fund_id = $1 AND NOT EXISTS (SELECT 1 FROM account a WHERE a.vehicle_id = v.id AND a.role = r.role) ORDER BY v.code`,
+        [ch.fundId, STANDARD_CHART.map((a) => a.role)])).rows;
+      const name = new Map(STANDARD_CHART.map((a) => [a.role, `${a.code} ${a.name}`]));
+      body = html`<table>${field('Fund', fund?.name)}</table>
+        ${r.status === 'pending' ? table(['Vehicle', 'Account to be added'], missing.map((m) => html`<tr><td>${m.code}</td><td>${name.get(m.role as never)}</td></tr>`), 'Nothing is missing.') : ''}`;
       break;
     }
     case 'set_fee_terms': {

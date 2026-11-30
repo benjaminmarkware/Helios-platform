@@ -122,7 +122,7 @@ ledgerRoutes.get('/journals/:id', async (c) => {
      WHERE l.journal_id = $1 ORDER BY (l.amount_cents < 0), ac.code, ie.legal_name`, [id])).rows;
   const source = j.source_id ? ({
     capital_call: `/events/${j.source_id}`, distribution: `/events/${j.source_id}`, payment: `/events/${j.source_id}`,
-    cash_receipt: `/receipts/${j.source_id}`, quarter_end: `/closes/${j.source_id}`, valuation: `/closes/${j.source_id}`,
+    cash_receipt: `/receipts/${j.source_id}`, management_fee: `/fee-runs/${j.source_id}`, quarter_end: `/closes/${j.source_id}`, valuation: `/closes/${j.source_id}`,
   } as Record<string, string>)[j.source_type] : undefined;
   const totalDr = lines.reduce((s, l) => s + (BigInt(l.amount) > 0n ? BigInt(l.amount) : 0n), 0n);
   return c.html(layout(c.get('user'), `Journal: ${j.description}`, html`

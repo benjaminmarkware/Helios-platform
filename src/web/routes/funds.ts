@@ -14,6 +14,8 @@ import {
   type ComponentInput, type EventType, type Purpose,
 } from '../../events/fund-events.js';
 import { FEE_TYPES, bpText, feeTermsHistory, ppmText, approveOffsettableFee, recordOffsettableFee, rejectOffsettableFee, type FeeType } from '../../fees/terms.js';
+import { approveFeeRun, offsetsCarriedForward, prepareFeeRun, rejectFeeRun } from '../../fees/run.js';
+import type { FeeProposal } from '../../engines/fees.js';
 import { commitmentBalances } from '../../ledger/balances.js';
 import { formatDuration, serviceLevels } from '../../reporting/service-levels.js';
 import { au, auTime, aud, badge, dollarsField, layout, postButton, rejectForm, table, UserError, type Env } from '../ui.js';
@@ -61,6 +63,11 @@ fundRoutes.get('/funds/:id', async (c) => {
 
   const sl = await serviceLevels(pool, fundId);
   const terms = await feeTermsHistory(pool, fundId);
+  const carried = (await offsetsCarriedForward(pool, fundId)).filter((x) => x.cents > 0n);
+  const runs = (await pool.query<{ id: string; quarter_start: string; status: string; gross: string | null; offsets: string | null; owed: string | null; preparer: string }>(
+    `SELECT r.id, to_char(r.quarter_start, 'YYYY-MM-DD') AS quarter_start, r.status, u.name AS preparer,
+            r.proposal->'totals'->>'grossFeeCents' AS gross, r.proposal->'totals'->>'offsetAppliedCents' AS offsets, r.proposal->'totals'->>'owedCents' AS owed
+     FROM fee_run r JOIN app_user u ON u.id = r.prepared_by WHERE r.fund_id = $1 ORDER BY r.quarter_start DESC, r.prepared_at DESC`, [fundId])).rows;
   const codeOf = new Map(vehicles.map((v) => [v.id, v.code]));
   const offsets = (await pool.query<{ id: string; received_date: string; code: string; company: string; fee_type: string; amount: string; offset_bp: number; offset_cents: string; status: string }>(
     `SELECT o.id, to_char(o.received_date, 'YYYY-MM-DD') AS received_date, v.code, o.company, o.fee_type, o.amount_cents::text AS amount,
@@ -89,7 +96,15 @@ fundRoutes.get('/funds/:id', async (c) => {
       <td>${au(t.effectiveFrom)}${i === 0 ? html` ${badge('active')}` : ''}</td><td>${ppmText(t.rateInvestmentPeriodPpm)}</td><td>${ppmText(t.ratePostPeriodPpm)}</td>
       <td>${au(t.investmentPeriodEnd)}</td><td>${codeOf.get(t.defaultFeeVehicleId) ?? ''}</td><td>${bpText(t.ritcBp)}</td>
       <td class="muted">${FEE_TYPES.map((x) => `${x} ${bpText(t.offsetBp[x])}`).join(', ')}</td></tr>`), 'No fee terms yet. Fees cannot be calculated until they are set.')}
+    <h2>Management fee runs</h2>
+    ${terms.length ? html`<form method="post" action="/funds/${fundId}/fee-runs" class="inline card">
+      <label>Quarter starting <input type="date" name="quarterStart" required></label><button class="primary">Prepare fee run</button>
+      <span class="muted">1 January, April, July or October. A second person reviews and approves it.</span></form>` : ''}
+    ${table(['Quarter starting', 'Status', 'Gross fee', 'Offsets applied', 'Owed to manager (incl. GST)', 'Prepared by'], runs.map((r) => html`<tr>
+      <td><a href="/fee-runs/${r.id}">${au(r.quarter_start)}</a></td><td>${badge(r.status)}</td><td class="num">${aud(r.gross)}</td>
+      <td class="num">${aud(r.offsets)}</td><td class="num">${aud(r.owed)}</td><td>${r.preparer}</td></tr>`), 'No fee runs yet.')}
     <h2>Fees received by the manager (fee offsets)</h2>
+    ${carried.length ? html`<p>Offsets carried forward to the next fee: ${carried.map((x, i) => html`${i ? ', ' : ''}<strong>${x.code} ${aud(x.cents)}</strong>`)}</p>` : ''}
     <p><a href="/funds/${fundId}/offsets/new">Record a fee received by the manager</a></p>
     ${table(['Received', 'Vehicle', 'Company', 'Type', 'Amount received', 'Offset %', 'Offset', 'Status'], offsets.map((o) => html`<tr><td>${au(o.received_date)}</td><td>${o.code}</td>
       <td><a href="/offsets/${o.id}">${o.company}</a></td><td>${o.fee_type}</td><td class="num">${aud(o.amount)}</td><td>${bpText(o.offset_bp)}</td>
@@ -185,6 +200,82 @@ fundRoutes.post('/offsets/:id/reject', async (c) => {
   const b = await c.req.parseBody();
   await rejectOffsettableFee(c.get('deps').pool, { actor: c.get('user').id, feeId: c.req.param('id'), reason: str(b.reason) });
   return c.redirect(`/offsets/${c.req.param('id')}`);
+});
+
+// --- Management fee runs ------------------------------------------------------------------------------
+fundRoutes.post('/funds/:id/fee-runs', async (c) => {
+  const b = await c.req.parseBody();
+  const id = await prepareFeeRun(c.get('deps').pool, { actor: c.get('user').id, fundId: c.req.param('id'), quarterStart: str(b.quarterStart) });
+  return c.redirect(`/fee-runs/${id}`);
+});
+
+fundRoutes.get('/fee-runs/:id', async (c) => {
+  const { pool } = c.get('deps');
+  const me = c.get('user');
+  const r = (await pool.query<{
+    id: string; fund_id: string; fund: string; quarter_start: string; status: string; proposal: FeeProposal; prepared_by: string; preparer: string;
+    prepared_at: Date; decider: string | null; decided_at: Date | null; rejection_reason: string | null;
+  }>(`SELECT r.id, r.fund_id, f.name AS fund, to_char(r.quarter_start, 'YYYY-MM-DD') AS quarter_start, r.status, r.proposal, r.prepared_by,
+             p.name AS preparer, r.prepared_at, d.name AS decider, r.decided_at, r.rejection_reason
+      FROM fee_run r JOIN fund f ON f.id = r.fund_id JOIN app_user p ON p.id = r.prepared_by LEFT JOIN app_user d ON d.id = r.decided_by WHERE r.id = $1`,
+    [c.req.param('id')])).rows[0];
+  if (!r) return c.notFound();
+  const p = r.proposal;
+  const inp = p.inputs;
+  const journals = (await pool.query<{ id: string; code: string }>(
+    "SELECT j.id, v.code FROM journal j JOIN vehicle v ON v.id = j.vehicle_id WHERE j.source_type = 'management_fee' AND j.source_id = $1 ORDER BY v.code", [r.id])).rows;
+  const fee = (x: unknown) => aud(x as string);
+  const rows: Array<[string, (v: FeeProposal['vehicles'][number]) => unknown, boolean?]> = [
+    ['Investment capital (basis for the split)', (v) => fee(v.investmentCapitalCents)],
+    ['Invested capital (cost of investments held)', (v) => fee(v.investedCapitalCents)],
+    ['Fee on commitments', (v) => html`${fee(v.commitmentFeeCents)}${v.roundingAdjusted ? html` ${badge('rounding')}` : ''}`],
+    ['Fee on invested capital', (v) => fee(v.investedCapitalFeeCents)],
+    ['Gross fee', (v) => fee(v.grossFeeCents), true],
+    ['Offsets available', (v) => fee(v.offsetsAvailableCents)],
+    ['Offsets applied', (v) => fee(v.offsetAppliedCents)],
+    ['Offsets carried forward', (v) => fee(v.carryForwardCents)],
+    ['Net fee', (v) => fee(v.netFeeCents), true],
+    ['GST (10%)', (v) => fee(v.gstCents)],
+    [`Reduced input tax credit (${bpText(inp.ritcBp)} of GST)`, (v) => fee(v.ritcCents)],
+    ['GST not recoverable', (v) => fee(v.nonRecoverableGstCents)],
+    ['Owed to the manager (net fee + GST)', (v) => fee(v.owedCents), true],
+  ];
+  const t = p.totals as unknown as Record<string, string>;
+  const totalFor: Record<string, string | undefined> = { 'Gross fee': t.grossFeeCents, 'Offsets applied': t.offsetAppliedCents, 'Net fee': t.netFeeCents,
+    'GST (10%)': t.gstCents, 'GST not recoverable': t.nonRecoverableGstCents, 'Owed to the manager (net fee + GST)': t.owedCents };
+  totalFor[`Reduced input tax credit (${bpText(inp.ritcBp)} of GST)`] = t.ritcCents;
+  return c.html(layout(me, `Management fee run — quarter starting ${au(r.quarter_start)}`, html`
+    <p><a href="/funds/${r.fund_id}">${r.fund}</a> · ${badge(r.status)} · Prepared by ${r.preparer} ${auTime(r.prepared_at)}${r.decider ? ` · Decided by ${r.decider} ${auTime(r.decided_at)}` : ''}</p>
+    ${r.rejection_reason ? html`<div class="warn">Rejected: ${r.rejection_reason}</div>` : ''}
+    <div class="card"><table>
+      <tr><th style="width:280px">Quarter</th><td>${au(inp.quarterStart)} to ${au(inp.quarterEnd)}, charged in advance on ${au(inp.chargeDate)}</td></tr>
+      <tr><th>Rates</th><td>${ppmText(inp.rateInvestmentPeriodPpm)} a year during the investment period (ends ${au(inp.investmentPeriodEnd)}), ${ppmText(inp.ratePostPeriodPpm)} after</td></tr>
+      <tr><th>Commitments on the charge date</th><td>${fee(inp.totalCommitmentsCents)}</td></tr>
+      ${p.segments.map((sg) => html`<tr><th>${sg.basis === 'commitment' ? 'On commitments' : 'On invested capital'}</th>
+        <td>${au(sg.from)} to ${au(sg.to)} (${sg.days} days): ${ppmText(sg.ratePpm)} × ${sg.fraction === 'quarter' ? '¼ (a full quarter)' : `${sg.days}/365`}</td></tr>`)}
+      ${p.segments.some((sg) => sg.basis === 'commitment') ? html`<tr><th>Fee on commitments (fund)</th><td>${fee(p.commitmentFeeTotalCents)}${p.usedDefaultVehicle
+        ? ' — nothing invested yet, so all to the default fee vehicle' : ' — split across vehicles by investment capital'}</td></tr>` : ''}
+    </table></div>
+    <table><thead><tr><th></th>${p.vehicles.map((v) => html`<th class="num">${v.code}</th>`)}<th class="num">Total</th></tr></thead><tbody>
+      ${rows.map(([label, get, bold]) => html`<tr class="${bold ? 'total' : ''}"><td>${label}</td>${p.vehicles.map((v) => html`<td class="num">${get(v)}</td>`)}
+        <td class="num">${totalFor[label] !== undefined ? aud(totalFor[label]) : ''}</td></tr>`)}
+    </tbody></table>
+    <p class="muted">Each vehicle books Dr Management fees (gross), Cr Management fee offsets, Dr GST not recoverable, Dr GST receivable (the credit),
+      Cr Management fee payable. Nothing is called from investors; the manager is paid from vehicle cash.</p>
+    ${journals.length ? html`<p>Journals: ${journals.map((j, i) => html`${i ? ' · ' : ''}<a href="/journals/${j.id}">${j.code}</a>`)}</p>` : ''}
+    ${r.status === 'prepared' ? (r.prepared_by === me.id ? html`<p class="muted">You prepared this. Someone else must review and approve it.</p>` : html`
+      <p class="muted">On approval the fees are recalculated from the books; if anything has changed since this was prepared, approval is refused.</p>
+      <div class="actions">${postButton(`/fee-runs/${r.id}/approve`, 'Approve and post', { tone: 'primary' })}${rejectForm(`/fee-runs/${r.id}/reject`)}</div>`) : ''}`));
+});
+
+fundRoutes.post('/fee-runs/:id/approve', async (c) => {
+  await approveFeeRun(c.get('deps').pool, { actor: c.get('user').id, runId: c.req.param('id') });
+  return c.redirect(`/fee-runs/${c.req.param('id')}`);
+});
+fundRoutes.post('/fee-runs/:id/reject', async (c) => {
+  const b = await c.req.parseBody();
+  await rejectFeeRun(c.get('deps').pool, { actor: c.get('user').id, runId: c.req.param('id'), reason: str(b.reason) });
+  return c.redirect(`/fee-runs/${c.req.param('id')}`);
 });
 
 // --- Fund events --------------------------------------------------------------------------------------

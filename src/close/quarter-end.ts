@@ -3,7 +3,7 @@ import { withActor, logRefusals } from '../db/actor.js';
 import { insertJournals } from '../ledger/post.js';
 import type { Cents } from '../money.js';
 import { formatAud } from '../money.js';
-import { proposeAllocation, type AllocatedRole, type PnlBalance, type PnlRole } from '../engines/close.js';
+import { ALLOCATED_FOR, proposeAllocation, type AllocatedRole, type PnlBalance, type PnlRole } from '../engines/close.js';
 
 /**
  * Quarter-end close for one vehicle's period.
@@ -46,7 +46,8 @@ export interface CloseResult {
   warnings: string[];
 }
 
-const PNL_ROLES: PnlRole[] = ['interest_income', 'other_income', 'management_fees', 'fund_expenses', 'realised_gain', 'unrealised_movement'];
+// Every P&L role the allocation engine knows about (one list, so the close and the engine cannot drift apart).
+const PNL_ROLES = Object.keys(ALLOCATED_FOR) as PnlRole[];
 const ALLOCATED_ROLES: AllocatedRole[] = ['allocated_income', 'allocated_expenses', 'allocated_realised', 'allocated_unrealised'];
 
 export async function prepareClose(
@@ -134,7 +135,7 @@ export async function approveClose(pool: pg.Pool, args: { actor: string; closeId
 
       // b. Allocate every P&L account by net contributed capital in the vehicle at period end.
       const pnl: PnlBalance[] = [];
-      for (const role of PNL_ROLES) {
+      for (const role of PNL_ROLES.filter((r) => acct.has(r))) { // vehicles created before an account existed lack it
         pnl.push({ accountId: acct.get(role)!, role, balanceCents: await roleBalance(c, vehicleId, [role], end) });
       }
       const participants = (await c.query<{ position_id: string; legal_name: string; net: string }>(

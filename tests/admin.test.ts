@@ -132,6 +132,18 @@ describe('admin interface: Milestone 1 scenario by hand', () => {
     const fund = await pat.get(`/funds/${fundId}`);
     expect(fund.text).toContain('Example Co Two');
     expect(fund.text).toContain('2.00%');
+
+    // A fee run: Pat prepares, the review page shows the whole calculation, Pat cannot approve it.
+    const runUrl = await pat.submit(`/funds/${fundId}/fee-runs`, { quarterStart: '2026-10-01' });
+    const run = await alex.get(runUrl);
+    for (const t of ['$80,000,000.00', '2.00% × ¼ (a full quarter)', 'nothing invested yet, so all to the default fee vehicle', '$400,000.00', '$30,000.00', '$440,000.00']) {
+      expect(run.text).toContain(t);
+    }
+    expect((await alex.get('/')).text).toContain(`href="${runUrl}"`);
+    expect(await pat.refused(`${runUrl}/approve`)).toMatch(/someone else/);
+    // Rejected here so the by-hand Milestone 1 figures below stay as they were.
+    await alex.submit(`${runUrl}/reject`, { reason: 'Screen test only' });
+    expect((await alex.get(runUrl)).text).toContain('Rejected: Screen test only');
   });
 
   it('step 1: capital call prepared by Pat, approved by Alex, posted, notices issued — every line to the cent', async () => {

@@ -5,6 +5,7 @@ import { formatAud } from '../money.js';
 import { LedgerError } from './errors.js';
 
 export type SourceType =
+  | 'management_fee'
   | 'capital_call'
   | 'distribution'
   | 'cash_receipt'

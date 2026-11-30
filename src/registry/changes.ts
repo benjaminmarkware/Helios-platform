@@ -1,6 +1,6 @@
 import type pg from 'pg';
 import { withActor, logRefusals } from '../db/actor.js';
-import { createStandardChart } from '../ledger/chart.js';
+import { addMissingStandardAccounts, createStandardChart } from '../ledger/chart.js';
 import { FEE_TYPES, bpText, parseBp, parsePpm, ppmText, type FeeType } from '../fees/terms.js';
 import { formatAud, parseDollars } from '../money.js';
 
@@ -84,6 +84,11 @@ export type Change =
       ritcPercent?: string;
       /** Offset percentage per fee type; each defaults to "100". */
       offsetPercent?: Partial<Record<FeeType, string>>;
+    }
+  | {
+      /** Adds any standard accounts the fund's vehicles are missing (vehicles created before the chart grew). */
+      kind: 'add_standard_accounts';
+      fundId: string;
     };
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -126,6 +131,8 @@ export function describeChange(change: Change): string {
       return `Management fee terms from ${change.effectiveFrom}: ${ppmText(t.ip)} a year during the investment period (to ${change.investmentPeriodEnd}), ` +
         `${ppmText(t.post)} after; RITC ${bpText(t.ritc)}; offsets ${FEE_TYPES.map((x) => `${x} ${bpText(t.offsets[x])}`).join(', ')}`;
     }
+    case 'add_standard_accounts':
+      return 'Add any missing standard accounts to the fund\'s vehicles';
   }
 }
 
@@ -209,6 +216,14 @@ async function loadPending(c: pg.PoolClient, changeId: string, actor: string) {
   return cr;
 }
 
+async function addAccountsToFund(c: pg.PoolClient, fundId: string): Promise<string[]> {
+  const added: string[] = [];
+  for (const v of (await c.query<{ id: string; code: string }>('SELECT id, code FROM vehicle WHERE fund_id = $1 ORDER BY code', [fundId])).rows) {
+    added.push(...(await addMissingStandardAccounts(c, v.id)).map((a) => `${v.code}: ${a}`));
+  }
+  return added;
+}
+
 const one = async (c: pg.PoolClient, sql: string, params: unknown[]) =>
   (await c.query<{ id: string }>(sql, params)).rows[0]!.id;
 
@@ -280,9 +295,15 @@ async function apply(c: pg.PoolClient, ch: Change, preparedBy: string, approvedB
       return { investorEntityId: ch.investorEntityId };
     }
 
+    case 'add_standard_accounts':
+      return { accountsAdded: await addAccountsToFund(c, ch.fundId) };
+
     case 'set_fee_terms': {
       const t = feeTermsValues(ch);
+      // The fee run books into accounts older vehicles may not have yet; approving fee terms adds them.
+      const accountsAdded = await addAccountsToFund(c, ch.fundId);
       return {
+        accountsAdded,
         feeTermsId: await one(c,
           `INSERT INTO fund_fee_terms (fund_id, effective_from, rate_investment_period_ppm, rate_post_period_ppm, investment_period_end,
              default_fee_vehicle_id, ritc_bp, offset_transaction_bp, offset_monitoring_bp, offset_director_bp, offset_break_bp, offset_other_bp,
