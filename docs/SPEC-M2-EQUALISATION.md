@@ -18,7 +18,7 @@ The late closer pays interest for coming in late, and a catch-up management fee.
 - **Full capital account true-up:** at each closing, all prior income, expenses, gains and losses are re-shared so that capital accounts are in proportion.
 - **Replay** is the catch-up method; interest and the recallable treatment are as below (all confirmed).
 
-## How a closing works (*proposed* where marked)
+## How a closing works
 1. **The closing:** new commitments are approved in the registry as now, with their close date. A closing then brings them level, prepared by one person and approved by another.
 2. **Catch-up, vehicle by vehicle ("replay").** The late closer is treated as if they had taken part in everything since first close:
    - they contribute **their share of every prior call**;
