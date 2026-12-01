@@ -1,6 +1,6 @@
 # Milestone 2, part 1 — Management fees
 
-Status: **agreed** (30 Nov 2026). Ready to build. Nothing is built until this is confirmed. The worked example is `tests/acceptance/m2-fees-scenario.yaml`.
+Status: **built** (1 Dec 2026): fee terms and offsets (step 1), the fee run (step 2), paying the manager and reversing a fee run (step 3). Nothing is built until this is confirmed. The worked example is `tests/acceptance/m2-fees-scenario.yaml`.
 
 ## What it does
 Each quarter, Helios calculates the fund's management fee and books it in each vehicle, with GST and any offsets, as an amount owed to the manager. Paying the manager is a separate step from the vehicle's cash. Fees are generated, not typed in. Every investor pays the same rate inside the fund. Fee discounts are paid by the manager to the investor directly, outside the fund, so they are not in Helios (decided by Ben, 30 Nov 2026).

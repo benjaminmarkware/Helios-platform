@@ -120,7 +120,9 @@ ledgerRoutes.get('/journals/:id', async (c) => {
      FROM journal_line l JOIN account ac ON ac.id = l.account_id
      LEFT JOIN position po ON po.id = l.position_id LEFT JOIN commitment cm ON cm.id = po.commitment_id LEFT JOIN investor_entity ie ON ie.id = cm.investor_entity_id
      WHERE l.journal_id = $1 ORDER BY (l.amount_cents < 0), ac.code, ie.legal_name`, [id])).rows;
-  const source = j.source_id ? ({
+  const isManagerPayment = j.source_type === 'payment' && j.source_id
+    ? !!(await pool.query('SELECT 1 FROM manager_payment WHERE id = $1', [j.source_id])).rowCount : false;
+  const source = isManagerPayment ? `/manager-payments/${j.source_id}` : j.source_id ? ({
     capital_call: `/events/${j.source_id}`, distribution: `/events/${j.source_id}`, payment: `/events/${j.source_id}`,
     cash_receipt: `/receipts/${j.source_id}`, management_fee: `/fee-runs/${j.source_id}`, quarter_end: `/closes/${j.source_id}`, valuation: `/closes/${j.source_id}`,
   } as Record<string, string>)[j.source_type] : undefined;

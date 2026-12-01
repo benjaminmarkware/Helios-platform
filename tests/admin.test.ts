@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type pg from 'pg';
 import { fileStore } from '../src/documents/store.js';
 import { createApp } from '../src/web/app.js';
-import { createUser, makePool } from './helpers.js';
+import { createTestFund, createUser, makePool } from './helpers.js';
 
 /**
  * Milestone 1 by hand: the whole acceptance scenario (call, distribution, quarter-end) driven only through the
@@ -335,5 +335,61 @@ describe('admin interface: Milestone 1 scenario by hand', () => {
       const r = await pat.get(url);
       expect(r.status, url).toBe(200);
     }
+  });
+});
+
+describe('admin interface: paying the manager and reversing a fee run', () => {
+  let pool: pg.Pool;
+  let pat: Browser;
+  let alex: Browser;
+  let g: Awaited<ReturnType<typeof createTestFund>>;
+  beforeAll(async () => {
+    pool = makePool();
+    const app = createApp({ pool, store: fileStore(await mkdtemp(path.join(tmpdir(), 'helios-admin-mgr-'))), cookieSecret: 'test-secret' }, { signIn: 'local-test-users' });
+    g = await createTestFund(pool, [{ investor: 'M', amountCents: 2_000_000_00n }]);
+    pat = new Browser(app);
+    alex = new Browser(app);
+    await pat.signIn(g.preparer);
+    await alex.signIn(g.approver);
+  });
+  afterAll(async () => pool.end());
+  const latest = async (kind: string) => (await pool.query<{ id: string }>(
+    `SELECT id FROM change_request WHERE kind = $1 AND status = 'pending' ORDER BY prepared_at DESC LIMIT 1`, [kind])).rows[0]!.id;
+
+  it('manager set-up, a fee run, then a payment reviewed with the bank account and cash in full', async () => {
+    await pat.submit('/registry/new/fee-terms', { fundId: g.fundId, effectiveFrom: '2026-10-01', rateIp: '2', ratePost: '', ipEnd: '2030-09-30',
+      defaultVehicle: g.vehicles.LP.id, ritc: '75', offset_transaction: '100', offset_monitoring: '100', offset_director: '100', offset_break: '100', offset_other: '100' });
+    await alex.submit(`/registry/${await latest('set_fee_terms')}/approve`);
+    await pat.submit('/registry/new/manager', { legalName: 'Screen Manager Pty Ltd', abn: '', bankName: 'Screen Manager Pty Ltd', bsb: '062-000', accountNumber: '12341234' });
+    await alex.submit(`/registry/${await latest('create_manager')}/approve`);
+    const { id: managerId } = (await pool.query("SELECT id FROM manager WHERE legal_name = 'Screen Manager Pty Ltd'")).rows[0];
+    await pat.submit('/registry/new/fund-manager', { fundId: g.fundId, managerId });
+    await alex.submit(`/registry/${await latest('set_fund_manager')}/approve`);
+    await pat.submit('/registry/new/manager-verify', { managerId, method: 'phone_callback' });
+    const verify = await latest('verify_manager_banking');
+    expect((await alex.get(`/registry/${verify}`)).text).toContain('BSB 062-000 · account 12341234');
+    await alex.submit(`/registry/${verify}/approve`);
+    expect((await pat.get('/managers')).text).toContain('Screen Manager Pty Ltd');
+
+    const run = await pat.submit(`/funds/${g.fundId}/fee-runs`, { quarterStart: '2026-10-01' });
+    await alex.submit(`${run}/approve`);
+    const fund = await pat.get(`/funds/${g.fundId}`);
+    expect(fund.text).toContain('Fee runs with an amount due to the manager');
+    expect(fund.text).toContain('$11,000.00');                    // $10,000 fee + $1,000 GST
+    const runId = run.split('/').pop()!;
+    const pay = await pat.submit(`/funds/${g.fundId}/manager-payments`, { [`run:${runId}`]: 'on', paymentDate: '2026-12-01' });
+    const review = await alex.get(pay);
+    for (const t of ['Screen Manager Pty Ltd', 'BSB 062-000', '12341234', '$11,000.00', 'more than the cash at bank']) expect(review.text).toContain(t);
+    expect((await alex.get('/')).text).toContain(`href="${pay}"`);
+    const reviewed = review.text.match(/name="reviewed" value="([0-9a-f]{64})"/)![1]!;
+    expect((await alex.post(`${pay}/approve`, { reviewed })).status).toBe(302);
+    expect((await alex.get(pay)).text).toContain('Paid to');
+
+    // Reversal: requested on the fee run page, approved on its own review page, which warns the manager was paid.
+    const rev = await pat.submit(`${run}/reverse`, { reason: 'Wrong rate' });
+    const revPage = await alex.get(rev);
+    expect(revPage.text).toContain('already been paid');
+    await alex.submit(`${rev}/approve`);
+    expect((await pat.get(`/funds/${g.fundId}`)).text).toContain('The manager owes the fund back');
   });
 });

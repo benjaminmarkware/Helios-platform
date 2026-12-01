@@ -14,7 +14,8 @@ import {
   type ComponentInput, type EventType, type Purpose,
 } from '../../events/fund-events.js';
 import { FEE_TYPES, bpText, feeTermsHistory, ppmText, approveOffsettableFee, recordOffsettableFee, rejectOffsettableFee, type FeeType } from '../../fees/terms.js';
-import { approveFeeRun, offsetsCarriedForward, prepareFeeRun, rejectFeeRun } from '../../fees/run.js';
+import { approveFeeRun, approveFeeRunReversal, offsetsCarriedForward, prepareFeeRun, rejectFeeRun, rejectFeeRunReversal, requestFeeRunReversal } from '../../fees/run.js';
+import { approveManagerPayment, feeRunsDue, managerOwesBack, managerPaymentReview, rejectManagerPayment, requestManagerPayment } from '../../fees/manager-payments.js';
 import type { FeeProposal } from '../../engines/fees.js';
 import { commitmentBalances } from '../../ledger/balances.js';
 import { formatDuration, serviceLevels } from '../../reporting/service-levels.js';
@@ -64,6 +65,15 @@ fundRoutes.get('/funds/:id', async (c) => {
   const sl = await serviceLevels(pool, fundId);
   const terms = await feeTermsHistory(pool, fundId);
   const carried = (await offsetsCarriedForward(pool, fundId)).filter((x) => x.cents > 0n);
+  const mgr = (await pool.query<{ legal_name: string; banking_verified: boolean; bsb: string | null; bank_account_number: string | null }>(
+    'SELECT m.legal_name, m.banking_verified, m.bsb, m.bank_account_number FROM fund f JOIN manager m ON m.id = f.manager_id WHERE f.id = $1', [fundId])).rows[0];
+  const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Australia/Sydney' });
+  const due = await feeRunsDue(pool, fundId, today);
+  const owesBack = await managerOwesBack(pool, fundId);
+  const mpays = (await pool.query<{ id: string; payment_date: string; status: string; total: string; preparer: string }>(
+    `SELECT mp.id, to_char(mp.payment_date, 'YYYY-MM-DD') AS payment_date, mp.status, u.name AS preparer,
+            (SELECT coalesce(sum(amount_cents), 0) FROM manager_payment_item WHERE manager_payment_id = mp.id)::text AS total
+     FROM manager_payment mp JOIN app_user u ON u.id = mp.prepared_by WHERE mp.fund_id = $1 ORDER BY mp.prepared_at DESC`, [fundId])).rows;
   const runs = (await pool.query<{ id: string; quarter_start: string; status: string; gross: string | null; offsets: string | null; owed: string | null; preparer: string }>(
     `SELECT r.id, to_char(r.quarter_start, 'YYYY-MM-DD') AS quarter_start, r.status, u.name AS preparer,
             r.proposal->'totals'->>'grossFeeCents' AS gross, r.proposal->'totals'->>'offsetAppliedCents' AS offsets, r.proposal->'totals'->>'owedCents' AS owed
@@ -103,6 +113,21 @@ fundRoutes.get('/funds/:id', async (c) => {
     ${table(['Quarter starting', 'Status', 'Gross fee', 'Offsets applied', 'Owed to manager (incl. GST)', 'Prepared by'], runs.map((r) => html`<tr>
       <td><a href="/fee-runs/${r.id}">${au(r.quarter_start)}</a></td><td>${badge(r.status)}</td><td class="num">${aud(r.gross)}</td>
       <td class="num">${aud(r.offsets)}</td><td class="num">${aud(r.owed)}</td><td>${r.preparer}</td></tr>`), 'No fee runs yet.')}
+    <h2>Paying the manager</h2>
+    <p>Manager: ${mgr ? html`<strong>${mgr.legal_name}</strong> · BSB ${mgr.bsb ?? '—'} account ${mgr.bank_account_number ?? '—'} · ${mgr.banking_verified ? badge('approved') : badge('pending')}`
+      : html`<span class="muted">none yet</span>`} · <a href="/registry/new/fund-manager?fund=${fundId}">${mgr ? 'Change' : 'Assign a manager'}</a> (through the registry)</p>
+    ${owesBack.length ? html`<div class="warn">The manager owes the fund back (paid under fee runs that were later reversed):
+      ${owesBack.map((o, i) => html`${i ? '; ' : ' '}${o.code}, quarter starting ${au(o.quarterStart)}: <strong>${aud(o.cents)}</strong>`)}</div>` : ''}
+    ${due.some((d) => d.dueCents > 0n) ? html`<form method="post" action="/funds/${fundId}/manager-payments" class="stack card">
+      <strong>Fee runs with an amount due to the manager</strong>
+      <table><thead><tr><th></th><th>Quarter starting</th><th>Vehicle</th><th class="num">Owed</th><th class="num">Already paid for this quarter</th><th class="num">Due</th></tr></thead><tbody>
+      ${due.filter((d) => d.dueCents > 0n).map((d) => html`<tr><td><input type="checkbox" name="run:${d.feeRunId}" checked></td><td>${au(d.quarterStart)}</td><td>${d.code}</td>
+        <td class="num">${aud(d.owedCents)}</td><td class="num">${aud(d.alreadyPaidCents)}</td><td class="num">${aud(d.dueCents)}</td></tr>`)}</tbody></table>
+      <label>Payment date</label><input type="date" name="paymentDate" required value="${today}">
+      <p><button class="primary">Request payment</button> <span class="muted">Each vehicle pays from its own cash. A second person reviews and approves.</span></p></form>`
+      : html`<p class="muted">Nothing is due to the manager.</p>`}
+    ${table(['Payment date', 'Status', 'Amount', 'Requested by'], mpays.map((m) => html`<tr><td><a href="/manager-payments/${m.id}">${au(m.payment_date)}</a></td>
+      <td>${badge(m.status)}</td><td class="num">${aud(m.total)}</td><td>${m.preparer}</td></tr>`), 'No payments to the manager yet.')}
     <h2>Fees received by the manager (fee offsets)</h2>
     ${carried.length ? html`<p>Offsets carried forward to the next fee: ${carried.map((x, i) => html`${i ? ', ' : ''}<strong>${x.code} ${aud(x.cents)}</strong>`)}</p>` : ''}
     <p><a href="/funds/${fundId}/offsets/new">Record a fee received by the manager</a></p>
@@ -224,6 +249,8 @@ fundRoutes.get('/fee-runs/:id', async (c) => {
   const inp = p.inputs;
   const journals = (await pool.query<{ id: string; code: string }>(
     "SELECT j.id, v.code FROM journal j JOIN vehicle v ON v.id = j.vehicle_id WHERE j.source_type = 'management_fee' AND j.source_id = $1 ORDER BY v.code", [r.id])).rows;
+  const reversals = (await pool.query<{ id: string; status: string; reason: string }>(
+    'SELECT id, status, reason FROM fee_run_reversal WHERE fee_run_id = $1 ORDER BY prepared_at', [r.id])).rows;
   const fee = (x: unknown) => aud(x as string);
   const rows: Array<[string, (v: FeeProposal['vehicles'][number]) => unknown, boolean?]> = [
     ['Investment capital (basis for the split)', (v) => fee(v.investmentCapitalCents)],
@@ -263,6 +290,10 @@ fundRoutes.get('/fee-runs/:id', async (c) => {
     <p class="muted">Each vehicle books Dr Management fees (gross), Cr Management fee offsets, Dr GST not recoverable, Dr GST receivable (the credit),
       Cr Management fee payable. Nothing is called from investors; the manager is paid from vehicle cash.</p>
     ${journals.length ? html`<p>Journals: ${journals.map((j, i) => html`${i ? ' · ' : ''}<a href="/journals/${j.id}">${j.code}</a>`)}</p>` : ''}
+    ${reversals.map((x) => html`<p>Reversal ${badge(x.status)}: <a href="/fee-run-reversals/${x.id}">${x.reason}</a></p>`)}
+    ${r.status === 'approved' && !reversals.some((x) => x.status === 'requested') ? html`<form method="post" action="/fee-runs/${r.id}/reverse" class="inline card">
+      <input name="reason" placeholder="Reason for reversing this fee run" required size="50"><button>Request reversal</button>
+      <span class="muted">Only the latest fee run can be reversed. A second person approves.</span></form>` : ''}
     ${r.status === 'prepared' ? (r.prepared_by === me.id ? html`<p class="muted">You prepared this. Someone else must review and approve it.</p>` : html`
       <p class="muted">On approval the fees are recalculated from the books; if anything has changed since this was prepared, approval is refused.</p>
       <div class="actions">${postButton(`/fee-runs/${r.id}/approve`, 'Approve and post', { tone: 'primary' })}${rejectForm(`/fee-runs/${r.id}/reject`)}</div>`) : ''}`));
@@ -276,6 +307,99 @@ fundRoutes.post('/fee-runs/:id/reject', async (c) => {
   const b = await c.req.parseBody();
   await rejectFeeRun(c.get('deps').pool, { actor: c.get('user').id, runId: c.req.param('id'), reason: str(b.reason) });
   return c.redirect(`/fee-runs/${c.req.param('id')}`);
+});
+
+// --- Manager payments and fee run reversals --------------------------------------------------------------
+fundRoutes.post('/funds/:id/manager-payments', async (c) => {
+  const b = await c.req.parseBody();
+  const feeRunIds = Object.keys(b).filter((k) => k.startsWith('run:')).map((k) => k.slice(4));
+  if (!feeRunIds.length) throw new UserError('Tick at least one fee run to pay.');
+  const id = await requestManagerPayment(c.get('deps').pool, { actor: c.get('user').id, fundId: c.req.param('id'), feeRunIds: [...new Set(feeRunIds)], paymentDate: str(b.paymentDate) });
+  return c.redirect(`/manager-payments/${id}`);
+});
+
+fundRoutes.get('/manager-payments/:id', async (c) => {
+  const { pool } = c.get('deps');
+  const me = c.get('user');
+  const id = c.req.param('id');
+  const mp = (await pool.query<{ fund_id: string; fund: string; status: string; prepared_by: string; preparer: string; prepared_at: Date; decider: string | null;
+    decided_at: Date | null; rejection_reason: string | null; paid_bank_account_name: string | null; paid_bsb: string | null; paid_bank_account_number: string | null }>(
+    `SELECT mp.fund_id, f.name AS fund, mp.status, mp.prepared_by, p.name AS preparer, mp.prepared_at, d.name AS decider, mp.decided_at, mp.rejection_reason,
+            mp.paid_bank_account_name, mp.paid_bsb, mp.paid_bank_account_number
+     FROM manager_payment mp JOIN fund f ON f.id = mp.fund_id JOIN app_user p ON p.id = mp.prepared_by LEFT JOIN app_user d ON d.id = mp.decided_by WHERE mp.id = $1`, [id])).rows[0];
+  if (!mp) return c.notFound();
+  const r = await managerPaymentReview(pool, id);
+  const bankLine = mp.status === 'paid'
+    ? html`<strong>Paid to</strong> ${mp.paid_bank_account_name} · BSB ${mp.paid_bsb} · account ${mp.paid_bank_account_number} (as approved)`
+    : html`<strong>To</strong> ${r.manager.name}: ${r.manager.accountName ?? '—'} · BSB ${r.manager.bsb ?? '—'} · account ${r.manager.accountNumber ?? '—'} · ${r.manager.verified ? badge('approved') : badge('failed')}`;
+  return c.html(layout(me, `Management fee payment — ${r.manager.name}`, html`
+    <p><a href="/funds/${mp.fund_id}">${mp.fund}</a> · ${badge(mp.status)} · Pay on ${au(r.paymentDate)} · Requested by ${mp.preparer} ${auTime(mp.prepared_at)}${mp.decider ? ` · Decided by ${mp.decider} ${auTime(mp.decided_at)}` : ''}</p>
+    ${mp.rejection_reason ? html`<div class="warn">Rejected: ${mp.rejection_reason}</div>` : ''}
+    <div class="card">${bankLine}</div>
+    ${table(['Quarter starting', 'Vehicle', 'Amount'], [...r.items.map((i) => html`<tr><td><a href="/fee-runs/${i.feeRunId}">${au(i.quarterStart)}</a></td><td>${i.code}</td><td class="num">${aud(i.amountCents)}</td></tr>`),
+      html`<tr class="total"><td>Total</td><td></td><td class="num">${aud(r.totalCents)}</td></tr>`])}
+    ${mp.status === 'requested' ? html`
+      <h2>Cash in each vehicle on ${au(r.paymentDate)}</h2>
+      ${table(['Vehicle', 'Cash at bank', 'This payment', ''], r.vehicles.map((v) => html`<tr><td>${v.code}</td><td class="num">${aud(v.cashAtBankCents)}</td><td class="num">${aud(v.amountCents)}</td>
+        <td>${v.cashShort ? html`<span class="badge amber">more than the cash at bank</span>` : ''}</td></tr>`))}
+      ${r.vehicles.some((v) => v.cashShort) ? html`<div class="warn">A vehicle does not have enough cash at bank for this payment. Approval is allowed (for example if a subscription facility is drawn), but check before approving.</div>` : ''}
+      ${!r.manager.verified ? html`<div class="err">The manager's bank details are not verified. Approval will be refused.</div>` : ''}
+      ${mp.prepared_by === me.id ? html`<p class="muted">You requested this payment. Someone else must review and approve it.</p>` : html`
+        <p class="muted">Approving pays exactly these amounts to exactly this account: Dr Management fee payable, Cr Cash at bank, per vehicle. If anything above changes before you approve, approval is refused.</p>
+        <div class="actions"><form method="post" action="/manager-payments/${id}/approve" class="inline" onsubmit="return confirm('Approve and record this payment?')">
+          <input type="hidden" name="reviewed" value="${r.fingerprint}"><button class="primary">Approve payment</button></form>${rejectForm(`/manager-payments/${id}/reject`)}</div>`}` : ''}`));
+});
+
+fundRoutes.post('/manager-payments/:id/approve', async (c) => {
+  const b = await c.req.parseBody();
+  await approveManagerPayment(c.get('deps').pool, { actor: c.get('user').id, paymentId: c.req.param('id'), reviewedFingerprint: str(b.reviewed) });
+  return c.redirect(`/manager-payments/${c.req.param('id')}`);
+});
+fundRoutes.post('/manager-payments/:id/reject', async (c) => {
+  const b = await c.req.parseBody();
+  await rejectManagerPayment(c.get('deps').pool, { actor: c.get('user').id, paymentId: c.req.param('id'), reason: str(b.reason) });
+  return c.redirect(`/manager-payments/${c.req.param('id')}`);
+});
+
+fundRoutes.post('/fee-runs/:id/reverse', async (c) => {
+  const b = await c.req.parseBody();
+  const id = await requestFeeRunReversal(c.get('deps').pool, { actor: c.get('user').id, runId: c.req.param('id'), reason: str(b.reason) });
+  return c.redirect(`/fee-run-reversals/${id}`);
+});
+
+fundRoutes.get('/fee-run-reversals/:id', async (c) => {
+  const { pool } = c.get('deps');
+  const me = c.get('user');
+  const rv = (await pool.query<{ id: string; fee_run_id: string; reason: string; status: string; prepared_by: string; preparer: string; prepared_at: Date;
+    decider: string | null; decided_at: Date | null; rejection_reason: string | null; fund_id: string; fund: string; quarter_start: string; proposal: FeeProposal }>(
+    `SELECT rv.id, rv.fee_run_id, rv.reason, rv.status, rv.prepared_by, p.name AS preparer, rv.prepared_at, d.name AS decider, rv.decided_at, rv.rejection_reason,
+            r.fund_id, f.name AS fund, to_char(r.quarter_start, 'YYYY-MM-DD') AS quarter_start, r.proposal
+     FROM fee_run_reversal rv JOIN fee_run r ON r.id = rv.fee_run_id JOIN fund f ON f.id = r.fund_id JOIN app_user p ON p.id = rv.prepared_by
+     LEFT JOIN app_user d ON d.id = rv.decided_by WHERE rv.id = $1`, [c.req.param('id')])).rows[0];
+  if (!rv) return c.notFound();
+  const paid = (await pool.query<{ code: string; amount: string }>(
+    `SELECT v.code, sum(i.amount_cents)::text AS amount FROM manager_payment_item i JOIN manager_payment mp ON mp.id = i.manager_payment_id JOIN vehicle v ON v.id = i.vehicle_id
+     WHERE i.fee_run_id = $1 AND mp.status = 'paid' GROUP BY v.code ORDER BY v.code`, [rv.fee_run_id])).rows;
+  return c.html(layout(me, `Reverse the fee run for the quarter starting ${au(rv.quarter_start)}`, html`
+    <p><a href="/funds/${rv.fund_id}">${rv.fund}</a> · <a href="/fee-runs/${rv.fee_run_id}">The fee run</a> · ${badge(rv.status)} · Requested by ${rv.preparer} ${auTime(rv.prepared_at)}${rv.decider ? ` · Decided by ${rv.decider} ${auTime(rv.decided_at)}` : ''}</p>
+    ${rv.rejection_reason ? html`<div class="warn">Rejected: ${rv.rejection_reason}</div>` : ''}
+    <div class="card"><table><tr><th style="width:220px">Reason</th><td>${rv.reason}</td></tr></table></div>
+    ${table(['Vehicle', 'Gross fee', 'Offsets applied', 'Owed to manager'], rv.proposal.vehicles.filter((v) => BigInt(v.grossFeeCents) > 0n).map((v) => html`<tr><td>${v.code}</td>
+      <td class="num">${aud(v.grossFeeCents)}</td><td class="num">${aud(v.offsetAppliedCents)}</td><td class="num">${aud(v.owedCents)}</td></tr>`))}
+    <p class="muted">Approving posts the exact mirror of this run's journals and marks it reversed: the quarter can then be run again, and the offsets it applied become available again.</p>
+    ${paid.length ? html`<div class="warn">The manager has already been paid for this run (${paid.map((p, i) => html`${i ? ', ' : ''}${p.code} ${aud(p.amount)}`)}). After reversal the manager owes that back; it is netted against the re-run's fee.</div>` : ''}
+    ${rv.status === 'requested' ? (rv.prepared_by === me.id ? html`<p class="muted">You requested this. Someone else must review and approve it.</p>`
+      : html`<div class="actions">${postButton(`/fee-run-reversals/${rv.id}/approve`, 'Approve reversal', { tone: 'primary', confirm: 'Reverse this fee run?' })}${rejectForm(`/fee-run-reversals/${rv.id}/reject`)}</div>`) : ''}`));
+});
+
+fundRoutes.post('/fee-run-reversals/:id/approve', async (c) => {
+  await approveFeeRunReversal(c.get('deps').pool, { actor: c.get('user').id, reversalId: c.req.param('id') });
+  return c.redirect(`/fee-run-reversals/${c.req.param('id')}`);
+});
+fundRoutes.post('/fee-run-reversals/:id/reject', async (c) => {
+  const b = await c.req.parseBody();
+  await rejectFeeRunReversal(c.get('deps').pool, { actor: c.get('user').id, reversalId: c.req.param('id'), reason: str(b.reason) });
+  return c.redirect(`/fee-run-reversals/${c.req.param('id')}`);
 });
 
 // --- Fund events --------------------------------------------------------------------------------------

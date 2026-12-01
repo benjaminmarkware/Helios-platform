@@ -89,7 +89,17 @@ export type Change =
       /** Adds any standard accounts the fund's vehicles are missing (vehicles created before the chart grew). */
       kind: 'add_standard_accounts';
       fundId: string;
-    };
+    }
+  | { kind: 'create_manager'; legalName: string; abn?: string; bank?: BankDetails }
+  | { kind: 'update_manager'; managerId: string; legalName?: string; abn?: string; bank?: BankDetails }
+  | {
+      kind: 'verify_manager_banking';
+      managerId: string;
+      method: 'phone_callback' | 'signed_form' | 'portal' | 'bank_letter';
+      /** The exact bank details being verified. Set from the registry when the request is made; never from the caller. */
+      expected?: BankDetails;
+    }
+  | { kind: 'set_fund_manager'; fundId: string; managerId: string };
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -133,7 +143,30 @@ export function describeChange(change: Change): string {
     }
     case 'add_standard_accounts':
       return 'Add any missing standard accounts to the fund\'s vehicles';
+    case 'create_manager':
+      need(!!change.legalName?.trim(), 'The manager needs a legal name.');
+      if (change.bank) checkBank(change.bank);
+      return `Create manager ${change.legalName.trim()}`;
+    case 'update_manager':
+      need(!!change.managerId, 'Which manager?');
+      need(change.legalName !== undefined || change.abn !== undefined || change.bank !== undefined, 'Nothing to change.');
+      if (change.legalName !== undefined) need(!!change.legalName.trim(), 'The manager needs a legal name.');
+      if (change.bank) checkBank(change.bank);
+      return `Update manager${change.bank ? ' (bank details: verification will be cleared)' : ''}`;
+    case 'verify_manager_banking':
+      need(!!change.managerId, 'Which manager?');
+      return 'Verify manager bank details';
+    case 'set_fund_manager':
+      need(!!change.fundId && !!change.managerId, 'Which fund and which manager?');
+      return 'Set the fund\'s manager';
   }
+}
+
+function checkBank(b: BankDetails): void {
+  const need = (ok: unknown, msg: string) => { if (!ok) throw new RegistryError('invalid', msg); };
+  need(!!b.accountName?.trim(), 'Bank details need an account name.');
+  need(/^\d{3}-?\d{3}$/.test(b.bsb ?? ''), `"${b.bsb}" is not a valid BSB (six digits, e.g. 062-000).`);
+  need(/^\d{4,10}$/.test(b.accountNumber ?? ''), `"${b.accountNumber}" is not a valid account number (4 to 10 digits).`);
 }
 
 /** The fee terms of a set_fee_terms change as exact integers, with the agreed defaults filled in. */
@@ -152,6 +185,14 @@ export async function proposeChange(pool: pg.Pool, args: { actor: string; change
     let change = args.change;
     let summary = describeChange(change);
     return withActor(pool, args.actor, async (c) => {
+      if (change.kind === 'verify_manager_banking') {
+        const m = (await c.query<{ legal_name: string; bank_account_name: string | null; bsb: string | null; bank_account_number: string | null }>(
+          'SELECT legal_name, bank_account_name, bsb, bank_account_number FROM manager WHERE id = $1', [change.managerId])).rows[0];
+        if (!m) throw new RegistryError('invalid', 'Manager not found.');
+        if (!m.bank_account_name || !m.bsb || !m.bank_account_number) throw new RegistryError('invalid', 'There are no bank details on file to verify.');
+        change = { ...change, expected: { accountName: m.bank_account_name, bsb: m.bsb, accountNumber: m.bank_account_number } };
+        summary = `Verify manager bank details for ${m.legal_name}: ${m.bank_account_name}, BSB ${m.bsb}, account ${m.bank_account_number} (by ${change.method.replace('_', ' ')})`;
+      }
       if (change.kind === 'verify_banking') {
         // Pin the request to the account on file now: approval verifies exactly this account, or nothing.
         const e = (await c.query<{ legal_name: string; bank_account_name: string | null; bsb: string | null; bank_account_number: string | null }>(
@@ -297,6 +338,45 @@ async function apply(c: pg.PoolClient, ch: Change, preparedBy: string, approvedB
 
     case 'add_standard_accounts':
       return { accountsAdded: await addAccountsToFund(c, ch.fundId) };
+
+    case 'create_manager':
+      return {
+        managerId: await one(c,
+          `INSERT INTO manager (legal_name, abn, bank_account_name, bsb, bank_account_number) VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+          [ch.legalName.trim(), ch.abn?.trim() || null, ch.bank?.accountName ?? null, ch.bank?.bsb ?? null, ch.bank?.accountNumber ?? null]),
+      };
+
+    case 'update_manager': {
+      const r = await c.query(
+        `UPDATE manager SET legal_name = coalesce($2, legal_name), abn = CASE WHEN $3::boolean THEN $4 ELSE abn END,
+                bank_account_name = coalesce($5, bank_account_name), bsb = coalesce($6, bsb), bank_account_number = coalesce($7, bank_account_number)
+         WHERE id = $1`,
+        [ch.managerId, ch.legalName?.trim() ?? null, ch.abn !== undefined, ch.abn?.trim() || null,
+          ch.bank?.accountName ?? null, ch.bank?.bsb ?? null, ch.bank?.accountNumber ?? null]);
+      if (!r.rowCount) throw new RegistryError('invalid', 'Manager not found.');
+      return {};
+    }
+
+    case 'verify_manager_banking': {
+      const x = ch.expected;
+      if (!x) throw new RegistryError('invalid', 'This verification request does not say which bank account it verifies. Reject it and request it again.');
+      const r = await c.query(
+        `UPDATE manager SET banking_verified = true, banking_verified_by = $2, banking_verified_at = now(), banking_verification_method = $3
+         WHERE id = $1 AND bank_account_name = $4 AND bsb = $5 AND bank_account_number = $6`,
+        [ch.managerId, approvedBy, ch.method, x.accountName, x.bsb, x.accountNumber]);
+      if (!r.rowCount) {
+        throw new RegistryError('invalid',
+          `The bank details have changed since this verification was requested (it was for BSB ${x.bsb}, account ${x.accountNumber}). ` +
+          'Reject this request and verify the details now on file.');
+      }
+      return {};
+    }
+
+    case 'set_fund_manager': {
+      const r = await c.query('UPDATE fund SET manager_id = $2 WHERE id = $1', [ch.fundId, ch.managerId]);
+      if (!r.rowCount) throw new RegistryError('invalid', 'Fund not found.');
+      return {};
+    }
 
     case 'set_fee_terms': {
       const t = feeTermsValues(ch);
