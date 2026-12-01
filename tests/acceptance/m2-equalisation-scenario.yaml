@@ -1,0 +1,39 @@
+# Milestone 2, part 2 acceptance scenario: equalisation. DRAFT for Ben's review (1 Dec 2026). Test data only. Amounts in cents.
+# Builds on the Milestone 1 history of Test Fund I (investors A–E, $80,000,000 committed at first close 01/10/2026).
+history:
+  - { call: 1, date: 2026-12-01, due: 2026-12-15, LP: 500000000, TA: 333333333, TB: 100000000 }   # LP includes 200,000.00 for fees
+  - { distribution: 1, date: 2026-12-10, paid: 2026-12-12, TA: { return_of_capital: 100000000, recallable: 50000000 } }
+  - { fee_runs: [2026-10-01, 2027-01-01], rate_ppm: 20000 }
+
+closing:
+  late_closer: { investor: F, commitment: 2000000000, close_date: 2027-02-15 }   # F's share = 20,000,000 / 80,000,000 = 25% of prior activity
+  catch_up_due: 2027-03-01
+  interest_rate_ppm: 80000                                                       # 8.00% a year, typed for this closing
+  gp_choice: { LP: return, TA: return, TB: keep }
+
+expect:
+  catch_up:
+    share_of_calls:   { LP: 125000000, TA: 83333333, TB: 25000000, total: 233333333 }
+    share_of_returns: { TA: { return_of_capital: 25000000, recallable: 12500000 } }
+    net_cash:         208333333       # 2,333,333.33 - 250,000.00
+    drawn_against_commitment: 220833333
+    undrawn_after:    1779166667      # 88.9583% - the same as Investor A (10,675,000 / 12,000,000)
+  interest:
+    days: { calls: 76, returns: 79 }
+    by_vehicle: { LP: 2082192, TA: 955251, TB: 416438, total: 3453881 }
+    to_earlier_investors: { A: 518082, B: 1079338, C: 863470, D: 647603, E: 345388 }
+  returned_to_earlier_investors:      # LP and TA returned (recallable return of capital); TB kept
+    LP: { A: 18750000, B: 39062500, C: 31250000, D: 23437500, E: 12500000, total: 125000000 }
+    TA: { A: 8750000,  B: 18229167, C: 14583333, D: 10937500, E: 5833333,  total: 58333333 }
+  catch_up_fee:                       # two past fee quarters at 2%: 20,000,000 x 0.5% x 2
+    fee: 20000000
+    gst: 2000000
+    ritc: 1500000
+    non_recoverable_gst: 500000
+    owed_to_manager: 22000000
+  after_closing: every investor's drawn and undrawn percentages equal; capital in proportion in every vehicle
+
+controls:
+  - closing_self_approval_refused
+  - closing_changed_since_prepared_refused
+  - equalisation_check_fails_posts_nothing
