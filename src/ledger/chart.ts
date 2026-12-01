@@ -12,6 +12,7 @@ export type AccountRole =
   | 'distributions_payable'
   | 'accrued_expenses'
   | 'management_fee_payable'
+  | 'equalisation_interest_payable'
   | 'contributed_capital'
   | 'distributions_roc'
   | 'distributions_roc_recallable'
@@ -50,6 +51,7 @@ export const STANDARD_CHART: readonly AccountDef[] = [
   { code: '2000', name: 'Distributions payable', type: 'liability', role: 'distributions_payable', requiresPosition: false },
   { code: '2100', name: 'Accrued expenses', type: 'liability', role: 'accrued_expenses', requiresPosition: false },
   { code: '2200', name: 'Management fee payable', type: 'liability', role: 'management_fee_payable', requiresPosition: false },
+  { code: '2300', name: 'Equalisation interest payable to investors', type: 'liability', role: 'equalisation_interest_payable', requiresPosition: false },
   { code: '3000', name: 'Contributed capital', type: 'equity', role: 'contributed_capital', requiresPosition: true },
   { code: '3100', name: 'Distributions - return of capital', type: 'equity', role: 'distributions_roc', requiresPosition: true },
   { code: '3110', name: 'Distributions - return of capital (recallable)', type: 'equity', role: 'distributions_roc_recallable', requiresPosition: true },

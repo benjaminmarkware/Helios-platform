@@ -1,5 +1,6 @@
 import type pg from 'pg';
 import { withActor, logRefusals } from '../db/actor.js';
+import { assertNoneAwaiting } from '../equalisation/closing.js';
 import { insertJournals, type JournalProposal } from '../ledger/post.js';
 import type { Cents } from '../money.js';
 import { FundEventError } from '../events/fund-events.js';
@@ -39,6 +40,8 @@ export async function postCapitalCall(pool: pg.Pool, args: { actor: string; even
       if (ev.status !== 'approved') {
         throw new FundEventError('invalid_state', `Only an approved capital call can be posted (it is ${ev.status.replace('_', ' ')}).`);
       }
+      // A late closer must be equalised first, or the call would charge them alongside a catch-up of the same calls.
+      await assertNoneAwaiting(c, ev.fund_id);
 
       const compRows = (await c.query<{
         component_id: string; vehicle_id: string; code: string; purpose: string; amount_cents: string;
