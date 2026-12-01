@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type pg from 'pg';
 import { logRefusals, withActor } from '../db/actor.js';
 import { proposeFees, type FeeInputs, type FeeProposal } from '../engines/fees.js';
-import { insertJournals, type LineProposal } from '../ledger/post.js';
+import { insertJournals, reverseJournalIn, type LineProposal } from '../ledger/post.js';
 
 import { FeeError, feeTermsAt } from './terms.js';
 
@@ -182,3 +182,75 @@ export async function offsetsCarriedForward(db: pg.Pool | pg.PoolClient, fundId:
      FROM vehicle v WHERE v.fund_id = $1 ORDER BY v.code`, [fundId])).rows.map((r) => ({ code: r.code, cents: BigInt(r.c) }));
 }
 
+
+// --- Reversing an approved fee run ---------------------------------------------------------------------------
+
+async function checkReversible(c: pg.PoolClient, runId: string) {
+  const r = (await c.query<{ fund_id: string; quarter_start: string; status: string }>(
+    "SELECT fund_id, to_char(quarter_start, 'YYYY-MM-DD') AS quarter_start, status FROM fee_run WHERE id = $1 FOR UPDATE", [runId])).rows[0];
+  if (!r) throw new FeeError('not_found', 'Fee run not found.');
+  if (r.status !== 'approved') throw new FeeError('invalid_state', `Only an approved fee run can be reversed (this one is ${r.status}).`);
+  const later = (await c.query<{ q: string | null }>(
+    "SELECT to_char(min(quarter_start), 'YYYY-MM-DD') AS q FROM fee_run WHERE fund_id = $1 AND quarter_start > $2 AND status IN ('prepared', 'approved')",
+    [r.fund_id, r.quarter_start])).rows[0]!.q;
+  if (later) throw new FeeError('invalid_state', `Only the latest fee run can be reversed: reverse or reject the run for the quarter starting ${auDate(later)} first.`);
+  const pending = (await c.query('SELECT 1 FROM manager_payment_item i JOIN manager_payment mp ON mp.id = i.manager_payment_id WHERE i.fee_run_id = $1 AND mp.status = \'requested\'', [runId])).rowCount;
+  if (pending) throw new FeeError('invalid_state', 'This fee run is in a manager payment awaiting approval. Approve or reject that payment first.');
+  return r;
+}
+
+/** Asks for an approved fee run to be reversed (the latest only), with a reason. A second person approves. */
+export async function requestFeeRunReversal(pool: pg.Pool, args: { actor: string; runId: string; reason: string }): Promise<string> {
+  return logRefusals(pool, args.actor, 'requestFeeRunReversal', async () => {
+    if (!args.reason.trim()) throw new FeeError('invalid', 'A reversal needs a reason.');
+    return withActor(pool, args.actor, async (c) => {
+      await checkReversible(c, args.runId);
+      const live = (await c.query("SELECT 1 FROM fee_run_reversal WHERE fee_run_id = $1 AND status = 'requested'", [args.runId])).rowCount;
+      if (live) throw new FeeError('invalid_state', 'A reversal of this fee run is already awaiting approval.');
+      return (await c.query<{ id: string }>('INSERT INTO fee_run_reversal (fee_run_id, reason, prepared_by) VALUES ($1, $2, $3) RETURNING id',
+        [args.runId, args.reason.trim(), args.actor])).rows[0]!.id;
+    });
+  });
+}
+
+async function lockReversal(c: pg.PoolClient, reversalId: string, actor: string) {
+  const r = (await c.query<{ fee_run_id: string; reason: string; status: string; prepared_by: string }>(
+    'SELECT fee_run_id, reason, status, prepared_by FROM fee_run_reversal WHERE id = $1 FOR UPDATE', [reversalId])).rows[0];
+  if (!r) throw new FeeError('not_found', 'Reversal request not found.');
+  if (r.status !== 'requested') throw new FeeError('invalid_state', `This reversal has already been ${r.status}.`);
+  if (r.prepared_by === actor) throw new FeeError('maker_checker', 'You requested this reversal, so someone else must approve or reject it.');
+  return r;
+}
+
+/**
+ * Approves a reversal: posts the mirror of every journal the run posted (in one transaction), and marks the run
+ * reversed, so its quarter can be run again and the offsets it applied are available again. Anything already paid
+ * to the manager for that quarter is netted against the re-run (see managerOwesBack and the payment rules).
+ */
+export async function approveFeeRunReversal(pool: pg.Pool, args: { actor: string; reversalId: string }): Promise<{ journalIds: string[] }> {
+  return withActor(pool, args.actor, async (c) => {
+    const rev = await lockReversal(c, args.reversalId, args.actor);
+    await checkReversible(c, rev.fee_run_id);
+    const journals = (await c.query<{ journal_id: string }>(
+      'SELECT journal_id FROM fee_run_vehicle WHERE fee_run_id = $1 AND journal_id IS NOT NULL', [rev.fee_run_id])).rows;
+    const journalIds: string[] = [];
+    for (const j of journals) {
+      journalIds.push(await reverseJournalIn(c, { actor: args.actor, journalId: j.journal_id, reason: `Fee run reversed: ${rev.reason}`,
+        preparedBy: rev.prepared_by, approvedBy: args.actor }));
+    }
+    await c.query("UPDATE fee_run_reversal SET status = 'approved', decided_by = $2, decided_at = now() WHERE id = $1", [args.reversalId, args.actor]);
+    await c.query("UPDATE fee_run SET status = 'reversed' WHERE id = $1", [rev.fee_run_id]);
+    return { journalIds };
+  }, 'approveFeeRunReversal');
+}
+
+export async function rejectFeeRunReversal(pool: pg.Pool, args: { actor: string; reversalId: string; reason: string }): Promise<void> {
+  return logRefusals(pool, args.actor, 'rejectFeeRunReversal', async () => {
+    if (!args.reason.trim()) throw new FeeError('invalid', 'A rejection needs a reason.');
+    await withActor(pool, args.actor, async (c) => {
+      await lockReversal(c, args.reversalId, args.actor);
+      await c.query("UPDATE fee_run_reversal SET status = 'rejected', decided_by = $2, decided_at = now(), rejection_reason = $3 WHERE id = $1",
+        [args.reversalId, args.actor, args.reason.trim()]);
+    });
+  });
+}

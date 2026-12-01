@@ -40,7 +40,7 @@ registryRoutes.get('/registry', async (c) => {
     <div class="actions">
       <a href="/registry/new/client">New client</a> · <a href="/registry/new/fund">New fund</a> · <a href="/registry/new/investor">New investor</a> ·
       <a href="/registry/new/entity-update">Update investor entity (KYC / bank)</a> · <a href="/registry/new/verify-banking">Verify bank details</a> ·
-      <a href="/registry/new/commitment">New commitment</a>
+      <a href="/registry/new/commitment">New commitment</a> · <a href="/managers">Managers</a>
     </div>
     <h2>Pending (${pending.length})</h2>
     ${table(['Change', 'Prepared by', 'When', ''], pending.map((r) => html`<tr id="${r.id}"><td>${r.summary}</td><td>${r.preparer}</td><td>${auTime(r.prepared_at)}</td>
@@ -131,6 +131,41 @@ registryRoutes.get('/registry/:id', async (c) => {
       const name = new Map(STANDARD_CHART.map((a) => [a.role, `${a.code} ${a.name}`]));
       body = html`<table>${field('Fund', fund?.name)}</table>
         ${r.status === 'pending' ? table(['Vehicle', 'Account to be added'], missing.map((m) => html`<tr><td>${m.code}</td><td>${name.get(m.role as never)}</td></tr>`), 'Nothing is missing.') : ''}`;
+      break;
+    }
+    case 'create_manager':
+      body = html`<table>${field('Manager (legal name)', ch.legalName)}${field('ABN', ch.abn)}${field('Bank account', bankText(ch.bank))}</table>
+        ${ch.bank ? html`<p class="muted">New bank details start unverified and must be verified separately before any payment.</p>` : ''}`;
+      break;
+    case 'update_manager': {
+      const m = (await pool.query<{ legal_name: string; abn: string | null; bank_account_name: string | null; bsb: string | null; bank_account_number: string | null }>(
+        'SELECT legal_name, abn, bank_account_name, bsb, bank_account_number FROM manager WHERE id = $1', [ch.managerId])).rows[0];
+      const row = (label: string, now: string | null | undefined, proposed: string | undefined) => html`<tr><th style="width:200px">${label}</th>
+        <td>${now || html`<span class="muted">—</span>`}</td><td>${proposed === undefined ? html`<span class="muted">no change</span>`
+          : proposed !== (now ?? '') ? html`<strong>${proposed}</strong> ${badge('changed')}` : proposed}</td></tr>`;
+      body = html`<table><thead><tr><th></th><th>On file now</th><th>Proposed</th></tr></thead><tbody>
+        ${row('Legal name', m?.legal_name, ch.legalName)}${row('ABN', m?.abn, ch.abn)}
+        ${row('Bank account name', m?.bank_account_name, ch.bank?.accountName)}${row('BSB', m?.bsb, ch.bank?.bsb)}${row('Account number', m?.bank_account_number, ch.bank?.accountNumber)}
+        </tbody></table>
+        ${ch.bank ? html`<div class="warn">This changes the manager's bank account. Approving it clears verification; no fee can be paid to the new account until it is verified separately.</div>` : ''}`;
+      break;
+    }
+    case 'verify_manager_banking': {
+      const m = (await pool.query<{ legal_name: string; bank_account_name: string | null; bsb: string | null; bank_account_number: string | null }>(
+        'SELECT legal_name, bank_account_name, bsb, bank_account_number FROM manager WHERE id = $1', [ch.managerId])).rows[0];
+      const x = ch.expected;
+      const same = !!x && x.accountName === m?.bank_account_name && x.bsb === m?.bsb && x.accountNumber === m?.bank_account_number;
+      body = html`<table>${field('Manager', m?.legal_name)}${field('Account being verified', bankText(x))}${field('Verified by', ch.method.replace(/_/g, ' '))}
+        ${field('On file now', bankText(m && m.bsb ? { accountName: m.bank_account_name ?? '', bsb: m.bsb, accountNumber: m.bank_account_number ?? '' } : null))}</table>
+        ${r.status === 'pending' && !same ? html`<div class="err">The bank details on file have changed since this request was made. Approval will be refused.</div>` : ''}`;
+      break;
+    }
+    case 'set_fund_manager': {
+      const fund = (await pool.query<{ name: string; manager: string | null }>(
+        'SELECT f.name, m.legal_name AS manager FROM fund f LEFT JOIN manager m ON m.id = f.manager_id WHERE f.id = $1', [ch.fundId])).rows[0];
+      const m = (await pool.query<{ legal_name: string; banking_verified: boolean }>('SELECT legal_name, banking_verified FROM manager WHERE id = $1', [ch.managerId])).rows[0];
+      body = html`<table>${field('Fund', fund?.name)}${field('Manager now', fund?.manager)}${field('Proposed manager', m?.legal_name)}
+        ${field('Proposed manager\'s bank details verified', m?.banking_verified ? 'Yes' : 'No')}</table>`;
       break;
     }
     case 'set_fee_terms': {
@@ -320,6 +355,72 @@ registryRoutes.post('/registry/new/fee-terms', async (c) => {
     defaultFeeVehicleId: str(b.defaultVehicle), ritcPercent: str(b.ritc),
     offsetPercent: Object.fromEntries(FEE_TYPES.map((x) => [x, str(b[`offset_${x}`])])),
   });
+});
+
+// --- Managers -----------------------------------------------------------------------------------------
+registryRoutes.get('/managers', async (c) => {
+  const { rows } = await c.get('deps').pool.query<{ id: string; legal_name: string; abn: string | null; bank_account_name: string | null; bsb: string | null;
+    bank_account_number: string | null; banking_verified: boolean; banking_verification_method: string | null; banking_verified_at: Date | null; verifier: string | null; funds: string | null }>(
+    `SELECT m.id, m.legal_name, m.abn, m.bank_account_name, m.bsb, m.bank_account_number, m.banking_verified, m.banking_verification_method, m.banking_verified_at,
+            u.name AS verifier, (SELECT string_agg(name, ', ' ORDER BY name) FROM fund WHERE manager_id = m.id) AS funds
+     FROM manager m LEFT JOIN app_user u ON u.id = m.banking_verified_by ORDER BY m.legal_name`);
+  return c.html(layout(c.get('user'), 'Managers', html`
+    <p><a href="/registry/new/manager">New manager</a> · <a href="/registry/new/manager-update">Update a manager (bank details)</a> ·
+      <a href="/registry/new/manager-verify">Verify a manager's bank details</a> · <a href="/registry/new/fund-manager">Assign a manager to a fund</a></p>
+    ${table(['Manager', 'ABN', 'Bank account name', 'BSB', 'Account number', 'Bank verified', 'Funds'], rows.map((m) => html`<tr><td>${m.legal_name}</td><td>${m.abn ?? ''}</td>
+      <td>${m.bank_account_name ?? ''}</td><td>${m.bsb ?? ''}</td><td>${m.bank_account_number ?? ''}</td>
+      <td>${m.banking_verified ? html`${badge('approved')}<br><span class="muted">${(m.banking_verification_method ?? '').replace(/_/g, ' ')}, ${m.verifier ?? ''}, ${auTime(m.banking_verified_at)}</span>`
+        : m.bsb ? badge('pending') : html`<span class="muted">no details</span>`}</td><td>${m.funds ?? ''}</td></tr>`), 'No managers yet.')}`));
+});
+
+async function managerOptions(c: { get: (k: 'deps') => Env['Variables']['deps'] }) {
+  return (await c.get('deps').pool.query<{ id: string; legal_name: string }>('SELECT id, legal_name FROM manager ORDER BY legal_name')).rows;
+}
+
+registryRoutes.get('/registry/new/manager', (c) => c.html(form('New manager', '/registry/new/manager', html`
+  <label>Legal name</label><input name="legalName" required size="40"><label>ABN</label><input name="abn" size="20">${bankFields()}
+  <p class="muted">Bank details start unverified; verify them separately before any fee is paid.</p>`, c.get('user'))));
+registryRoutes.post('/registry/new/manager', async (c) => {
+  const b = await c.req.parseBody();
+  const bank = bankFrom(b);
+  return propose(c, { kind: 'create_manager', legalName: str(b.legalName), ...(str(b.abn) ? { abn: str(b.abn) } : {}), ...(bank ? { bank } : {}) });
+});
+
+registryRoutes.get('/registry/new/manager-update', async (c) => {
+  const managers = await managerOptions(c);
+  return c.html(form('Update a manager', '/registry/new/manager-update', html`
+    <label>Manager</label><select name="managerId">${managers.map((m) => html`<option value="${m.id}">${m.legal_name}</option>`)}</select>
+    ${bankFields()}<p class="muted">Changing bank details clears verification.</p>`, c.get('user')));
+});
+registryRoutes.post('/registry/new/manager-update', async (c) => {
+  const b = await c.req.parseBody();
+  const bank = bankFrom(b);
+  return propose(c, { kind: 'update_manager', managerId: str(b.managerId), ...(bank ? { bank } : {}) });
+});
+
+registryRoutes.get('/registry/new/manager-verify', async (c) => {
+  const managers = await managerOptions(c);
+  return c.html(form("Verify a manager's bank details", '/registry/new/manager-verify', html`
+    <label>Manager</label><select name="managerId">${managers.map((m) => html`<option value="${m.id}">${m.legal_name}</option>`)}</select>
+    <label>How were they verified?</label><select name="method"><option value="phone_callback">Phone call-back</option>
+      <option value="signed_form">Signed form</option><option value="bank_letter">Bank letter</option><option value="portal">Portal</option></select>`, c.get('user')));
+});
+registryRoutes.post('/registry/new/manager-verify', async (c) => {
+  const b = await c.req.parseBody();
+  return propose(c, { kind: 'verify_manager_banking', managerId: str(b.managerId), method: str(b.method) as 'phone_callback' });
+});
+
+registryRoutes.get('/registry/new/fund-manager', async (c) => {
+  const managers = await managerOptions(c);
+  const funds = (await c.get('deps').pool.query<{ id: string; name: string }>('SELECT id, name FROM fund ORDER BY name')).rows;
+  const fundId = c.req.query('fund');
+  return c.html(form('Assign a manager to a fund', '/registry/new/fund-manager', html`
+    <label>Fund</label><select name="fundId">${funds.map((f) => html`<option value="${f.id}" ${f.id === fundId ? 'selected' : ''}>${f.name}</option>`)}</select>
+    <label>Manager</label><select name="managerId">${managers.map((m) => html`<option value="${m.id}">${m.legal_name}</option>`)}</select>`, c.get('user')));
+});
+registryRoutes.post('/registry/new/fund-manager', async (c) => {
+  const b = await c.req.parseBody();
+  return propose(c, { kind: 'set_fund_manager', fundId: str(b.fundId), managerId: str(b.managerId) });
 });
 
 // --- Investors list -----------------------------------------------------------------------------------
