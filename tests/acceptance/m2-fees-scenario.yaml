@@ -18,6 +18,7 @@ fund:
 # Activity between fee runs (as in Milestone 1, without the typed-in fee):
 activity:
   - { date: 2026-12-01, call: { LP: { investment: 480000000 }, TA: { investment: 333333333 }, TB: { expenses: 100000000 } } }
+  - { date: 2026-12-09, purchase_at_cost: { LP: 480000000, TA: 333333333 } }
   - { date: 2026-12-10, sale_at_cost: { TA: 100000000 } }
   - { date: 2026-12-10, distribution: { TA: { return_of_capital: 100000000 } } }
   - { date: 2027-03-15, write_off_at_cost: { TA: 33333333 } }   # a write-off counts as a disposal

@@ -3,6 +3,7 @@ import type pg from 'pg';
 import { withActor } from '../src/db/actor.js';
 import { approveChange, proposeChange, rejectChange, RegistryError, type Change } from '../src/registry/changes.js';
 import { createTestFund, createUser, makePool, viaRegistry, type TestFund } from './helpers.js';
+import { STANDARD_CHART } from '../src/ledger/chart.js';
 
 let pool: pg.Pool;
 let f: TestFund;
@@ -91,7 +92,7 @@ describe('fund set-up', () => {
   it('creates the fund, its vehicles, a full chart of accounts and an open first period per vehicle', async () => {
     const accounts = await pool.query(
       'SELECT count(*) AS n FROM account WHERE vehicle_id = ANY($1)', [[f.vehicles.LP.id, f.vehicles.TA.id, f.vehicles.TB.id]]);
-    expect(accounts.rows[0].n).toBe(66n); // 22 accounts x 3 vehicles
+    expect(accounts.rows[0].n).toBe(BigInt(STANDARD_CHART.length * 3)); // the full standard chart for each of 3 vehicles
     const periods = await pool.query(
       "SELECT count(*) AS n FROM period WHERE status = 'open' AND vehicle_id = ANY($1)",
       [[f.vehicles.LP.id, f.vehicles.TA.id, f.vehicles.TB.id]]);
@@ -194,5 +195,30 @@ describe('banking', () => {
       kind: 'create_investor', name: 'Bad Bank',
       entities: [{ legalName: 'Bad Bank Pty Ltd', bank: { accountName: 'x', bsb: '06200', accountNumber: '12' } }],
     })).rejects.toThrow(/bsb_check|bank_account_number_check/);
+  });
+});
+
+describe('standard accounts for older vehicles', () => {
+  it('adds only the accounts a vehicle is missing, through an approved change', async () => {
+    const pool = makePool();
+    try {
+      const g = await createTestFund(pool, []);
+      // Simulate a vehicle created before the fee accounts existed (test-only: bypass triggers as the database superuser).
+      const c0 = await pool.connect();
+      await c0.query("SET session_replication_role = replica");
+      await c0.query("DELETE FROM account WHERE vehicle_id = $1 AND role IN ('gst_receivable', 'management_fee_offsets', 'non_recoverable_gst')", [g.vehicles.LP.id]);
+      await c0.query("SET session_replication_role = DEFAULT");
+      c0.release();
+      const added = await viaRegistry<{ accountsAdded: string[] }>(pool, g.preparer, g.approver, { kind: 'add_standard_accounts', fundId: g.fundId });
+      expect(added.accountsAdded).toEqual(['LP: 1160 GST receivable', 'LP: 5010 Management fee offsets', 'LP: 5020 Non-recoverable GST on management fees']);
+      const again = await viaRegistry<{ accountsAdded: string[] }>(pool, g.preparer, g.approver, { kind: 'add_standard_accounts', fundId: g.fundId });
+      expect(again.accountsAdded).toEqual([]);
+      // ...and that account writes outside an approved change are refused.
+      await expect(withActor(pool, g.approver, (c) => c.query(
+        "INSERT INTO account (vehicle_id, code, name, account_type, role) VALUES ($1, '9999', 'Rogue', 'asset', 'rogue')", [g.vehicles.LP.id])))
+        .rejects.toThrow(/approved change request/);
+    } finally {
+      await pool.end();
+    }
   });
 });

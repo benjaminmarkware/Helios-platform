@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type pg from 'pg';
 
 /** Errors raised by Helios controls: written for the user, and recorded as refusals. Anything else is a bug. */
-export const CONTROL_ERRORS = new Set(['UserError', 'FeeError', 'LedgerError', 'RegistryError', 'FundEventError', 'CloseError', 'StatementError',
+export const CONTROL_ERRORS = new Set(['UserError', 'FeeError', 'FeeEngineError', 'LedgerError', 'RegistryError', 'FundEventError', 'CloseError', 'StatementError',
   'CallEngineError', 'DistributionEngineError', 'CloseEngineError']);
 
 /** True when an error is a control refusing an action (a domain rule, or a database rule raised by a trigger or constraint). */

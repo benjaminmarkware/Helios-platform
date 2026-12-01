@@ -15,13 +15,16 @@ import { allocateProRata, formatAud } from '../money.js';
  */
 
 export type PnlRole =
-  | 'interest_income' | 'other_income' | 'management_fees' | 'fund_expenses' | 'realised_gain' | 'unrealised_movement';
+  | 'interest_income' | 'other_income' | 'management_fees' | 'management_fee_offsets' | 'non_recoverable_gst' | 'fund_expenses'
+  | 'realised_gain' | 'unrealised_movement';
 export type AllocatedRole = 'allocated_income' | 'allocated_expenses' | 'allocated_realised' | 'allocated_unrealised';
 
 export const ALLOCATED_FOR: Record<PnlRole, AllocatedRole> = {
   interest_income: 'allocated_income',
   other_income: 'allocated_income',
   management_fees: 'allocated_expenses',
+  management_fee_offsets: 'allocated_expenses',
+  non_recoverable_gst: 'allocated_expenses',
   fund_expenses: 'allocated_expenses',
   realised_gain: 'allocated_realised',
   unrealised_movement: 'allocated_unrealised',

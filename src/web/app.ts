@@ -132,6 +132,9 @@ async function workQueue(deps: AppDeps, _me: string): Promise<QueueItem[]> {
     SELECT 'Ledger request', lr.id, v.code || ': ' || lr.summary, lr.prepared_by, u.name, lr.prepared_at, lr.vehicle_id::text
       FROM ledger_request lr JOIN vehicle v ON v.id = lr.vehicle_id JOIN app_user u ON u.id = lr.prepared_by WHERE lr.status = 'requested'
     UNION ALL
+    SELECT 'Management fee run', r.id, f.name || ': quarter starting ' || to_char(r.quarter_start, 'DD/MM/YYYY'), r.prepared_by, u.name, r.prepared_at, NULL
+      FROM fee_run r JOIN fund f ON f.id = r.fund_id JOIN app_user u ON u.id = r.prepared_by WHERE r.status = 'prepared'
+    UNION ALL
     SELECT 'Fee offset', o.id, f.name || ': ' || o.fee_type || ' fee from ' || o.company || ' (' || v.code || ')', o.prepared_by, u.name, o.prepared_at, NULL
       FROM offsettable_fee o JOIN fund f ON f.id = o.fund_id JOIN vehicle v ON v.id = o.vehicle_id JOIN app_user u ON u.id = o.prepared_by
       WHERE o.status = 'requested'
@@ -154,6 +157,8 @@ async function workQueue(deps: AppDeps, _me: string): Promise<QueueItem[]> {
         return { ...base, summary: r.summary, link: `/payments/${r.id}` };
       case 'Ledger request':
         return { ...base, summary: r.summary, link: `/ledger-requests/${r.id}` };
+      case 'Management fee run':
+        return { ...base, summary: r.summary, link: `/fee-runs/${r.id}` };
       case 'Fee offset':
         return { ...base, summary: r.summary, link: `/offsets/${r.id}` };
       case 'Quarter-end close':
