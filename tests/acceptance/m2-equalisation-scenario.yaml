@@ -10,28 +10,23 @@ closing:
   catch_up_due: 2027-03-01
   interest_rate_ppm: 80000                                                       # 8.00% a year, typed for this closing
   gp_choice: { LP: return, TA: return, TB: keep }
+  history_also: [LP interest 120,000 on 2026-12-31, LP quarter-end close at 31/12/2026, distribution 1 paid 12/12/2026]
 
 expect:
-  catch_up:
-    share_of_calls:   { LP: 125000000, TA: 83333333, TB: 25000000, total: 233333333 }
-    share_of_returns: { TA: { return_of_capital: 25000000, recallable: 12500000 } }
-    net_cash:         208333333       # 2,333,333.33 - 250,000.00
-    drawn_against_commitment: 220833333
-    undrawn_after:    1779166667      # 88.9583% - the same as Investor A (10,675,000 / 12,000,000)
-  interest:
-    days: { calls: 76, returns: 79 }
-    by_vehicle: { LP: 2082192, TA: 955251, TB: 416438, total: 3453881 }
-    to_earlier_investors: { A: 518082, B: 1079338, C: 863470, D: 647603, E: 345388 }
-  returned_to_earlier_investors:      # LP and TA returned (recallable return of capital); TB kept
-    LP: { A: 18750000, B: 39062500, C: 31250000, D: 23437500, E: 12500000, total: 125000000 }
-    TA: { A: 8750000,  B: 18229167, C: 14583333, D: 10937500, E: 5833333,  total: 58333333 }
-  catch_up_fee:                       # two past fee quarters at 2%: 20,000,000 x 0.5% x 2; a fund expense owed to the manager
-    fee: 20000000
-    gst: 2000000
-    ritc: 1500000
-    non_recoverable_gst: 500000
-    owed_to_manager: 22000000
-  after_closing: every investor's drawn and undrawn percentages equal; capital and every allocated result account in proportion to commitment in every vehicle (full true-up)
+  # LP and TA returned: F's share = 20,000,000 / 100,000,000 = 20%, transferred from A–E. TB kept: F's share = 20,000,000 / 80,000,000 = 25%.
+  f_takes_on:
+    LP: { contributed_capital: 100000000 }
+    TA: { contributed_capital: 66666667, return_of_capital: 10000000, recallable: 10000000 }
+    TB: { contributed_capital: 25000000 }
+  net_cash_from_F: 171666667          # 1,000,000 + (666,666.67 - 200,000) + 250,000
+  net_cash_to_earlier: 146666667      # LP 1,000,000 + TA 466,666.67; Investor A 220,000.00
+  undrawn_after: { F: 1818333333, A: 1091000000 }   # everyone 9.0833% drawn
+  interest:                           # 8%, to 01/03/2027: on F's share of the call from 15/12/2026 (76 days), less the distribution from 12/12/2026 (79 days)
+    by_vehicle: { LP: 1665753, TA: 764201, TB: 416438, total: 2846392 }
+    to_A_in_LP: 249863                # 15% of 16,657.53
+  catch_up_fee: { fee: 20000000, owed_to_manager: 22000000 }   # two past quarters at 2% on 20,000,000, plus GST
+  true_up: LP allocated results (closed 31/12/2026) in proportion to commitment; F 20%, A 12%
+  after_closing: every investor's drawn and undrawn percentages equal; capital in proportion in every vehicle
 
 controls:
   - closing_self_approval_refused

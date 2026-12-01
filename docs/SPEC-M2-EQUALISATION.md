@@ -11,7 +11,11 @@ When an investor commits at a later closing, Helios brings them level with every
 The late closer pays interest for coming in late, and a catch-up management fee. All prior results are re-shared (a full capital account true-up), so everyone's capital account is in proportion, exactly as if the late closer had been in from first close.
 
 ## Decided by Ben (1 Dec 2026)
-- **Catch-up money:** the GP decides at each closing. Either it is **returned to earlier investors**, or it is **kept by the fund**. Either way everyone ends up equal: kept, everyone has drawn the same percentage and the fund holds extra cash, so later calls are smaller; returned, everyone is equal at a lower percentage.
+- **Catch-up money:** the GP decides at each closing, vehicle by vehicle. Either it is **returned to earlier investors**, or it is **kept by the fund**. Either way everyone ends up exactly equal, but the late closer's share differs:
+  - **Kept:** the late closer takes on its share at commitment ÷ commitments **before** the closing. Earlier investors are untouched. Everyone ends at the higher drawn percentage, and the fund holds the extra cash.
+  - **Returned:** the late closer takes on its share at commitment ÷ commitments **after** the closing, and exactly that share of the history is **transferred from the earlier investors** (corrected by Ben, 1 Dec 2026: option 1, "transfer of history"). Everyone ends at the lower drawn percentage.
+
+  An earlier draft returned the "kept" amount to earlier investors. That leaves them below the late closer, and has been corrected.
 - **Equalisation interest** is paid to the **earlier investors**. It is not income of the fund.
 - **The interest rate is typed in per closing.**
 - **Catch-up management fee:** the fees on the late closer's commitment since first close (including the quarter they join), owed to the manager, with no interest. It is **paid from the fund and is a fund expense**. With the true-up, the net effect is that the late closer bears exactly their catch-up fee, and earlier investors' total fees are unchanged. Ben's reasoning: past fees are re-shared pro rata to include the late closer, and the catch-up fee is shared pro rata too.
@@ -20,12 +24,11 @@ The late closer pays interest for coming in late, and a catch-up management fee.
 
 ## How a closing works
 1. **The closing:** new commitments are approved in the registry as now, with their close date. A closing then brings them level, prepared by one person and approved by another.
-2. **Catch-up, vehicle by vehicle ("replay").** The late closer is treated as if they had taken part in everything since first close:
-   - they contribute **their share of every prior call**;
-   - they receive **their share of every prior distribution**, both returns of capital (keeping track of the recallable part) and income;
-   - their share is their commitment ÷ the commitments before the closing.
+2. **Catch-up, vehicle by vehicle.** The vehicle's "history" is its contributed capital, returns of capital (non-recallable and recallable) and income distributions.
+   - **Kept:** each late closer takes on that share of the history at commitment ÷ commitments before the closing, and pays the net in cash, which the fund keeps.
+   - **Returned:** each late closer takes on its share at commitment ÷ commitments after the closing. The same amounts are moved off the earlier investors, line by line, pro rata to their own balances. Cash settles the net: the late closer pays it and the earlier investors receive it.
 
-   Settled in cash, they pay the net amount. Their drawn and undrawn percentages then match everyone else's exactly.
+   Either way, every investor's record reads as if the late closer had been in from first close, and drawn and undrawn percentages match exactly.
 3. **True-up of prior results, per vehicle.**
    - Every allocated result account (allocated income, expenses, realised and unrealised gains) is re-shared so each investor's balance is their share of the total by commitment, which after the catch-up equals their share of capital in that vehicle.
    - It's posted as one balanced journal on the catch-up date, in the open period. Locked periods are never touched.
@@ -37,7 +40,7 @@ The late closer pays interest for coming in late, and a catch-up management fee.
    - at the rate typed for the closing, rounded half-up;
    - paid **in addition to** the commitment, so it doesn't reduce undrawn;
    - passed to earlier investors pro rata to their commitments.
-5. **The GP's choice per vehicle:** **return** the net catch-up to earlier investors as a **recallable return of capital**, pro rata to their capital in that vehicle; or **keep** it in the fund.
+5. **The GP's choice is made per vehicle** (see 2). Mixing keep and return across vehicles still leaves everyone exactly equal.
    - **Catch-up fee:** the late closer's commitment × the rate in force for each past fee quarter since first close, including the quarter they join, plus GST and the RITC as for fees. It's booked on the catch-up date in the vehicles, split as a fee run would split it: Dr management fees, Dr non-recoverable GST, Dr GST receivable, Cr management fee payable. It's paid to the manager with the existing manager payment controls. From the next quarter the late closer is in the normal fee run.
 6. **Each vehicle is equalised separately** (CLAUDE.md: equalisation must be per vehicle).
 
@@ -46,7 +49,8 @@ The late closer pays interest for coming in late, and a catch-up management fee.
 - **Catch-up distributions (the late closer):** Dr distributions – return of capital, the recallable part and income (each to its own account), Cr distributions payable. This is netted in the same settlement.
 - **True-up:** per allocated result account, Dr/Cr between investors' positions so each balance is their commitment share. It's zero-sum per account, with no cash.
 - **Interest:** Dr cash, Cr equalisation interest payable (a liability). Then, when paid to earlier investors: Dr payable, Cr cash. No income, no capital.
-- **If returned to earlier investors:** Dr distributions – return of capital (recallable), Cr distributions payable, then paid as now (reviewed, approved, verified accounts).
+- **If returned, the transfer from earlier investors:** for each earlier investor, Dr contributed capital and Cr each kind of distribution, for the share moved to the late closer, and Cr distributions payable for the net cash they receive. It is paid with the existing payment controls (reviewed, approved, verified accounts).
+- **Equalisation interest** is owed by the late closer (Dr other receivables) and owed to earlier investors (Cr equalisation interest payable to investors, a new liability account, 2300).
 
 ## Controls
 - **Maker-checker:** the closing is prepared by one person and approved by another; it is a pure engine with a validated proposal, posted in one transaction.
@@ -57,7 +61,7 @@ The late closer pays interest for coming in late, and a catch-up management fee.
 ## Decisions log (Ben, 1 Dec 2026)
 - Replay catch-up per vehicle, including income distributions so capital accounts end equal.
 - Interest: simple, days ÷ 365, paid on top of the commitment, to earlier investors pro rata.
-- Returned catch-up is a recallable return of capital.
+- Returned catch-up is booked as a **transfer of history** from earlier investors to the late closer (Ben, 1 Dec 2026, replacing "recallable return of capital", which could not leave everyone equal).
 - The catch-up fee includes the joining quarter, is paid from the fund as a fund expense, and has no interest.
 - **Full capital account true-up** of all prior results at each closing.
 
