@@ -1,4 +1,4 @@
-# Milestone 2, part 2 acceptance scenario: equalisation. DRAFT for Ben's review (1 Dec 2026). Test data only. Amounts in cents.
+# Milestone 2, part 2 acceptance scenario: equalisation. Agreed (1 Dec 2026): replay, interest, full capital account true-up. Test data only. Amounts in cents.
 # Builds on the Milestone 1 history of Test Fund I (investors A–E, $80,000,000 committed at first close 01/10/2026).
 history:
   - { call: 1, date: 2026-12-01, due: 2026-12-15, LP: 500000000, TA: 333333333, TB: 100000000 }   # LP includes 200,000.00 for fees
@@ -25,13 +25,13 @@ expect:
   returned_to_earlier_investors:      # LP and TA returned (recallable return of capital); TB kept
     LP: { A: 18750000, B: 39062500, C: 31250000, D: 23437500, E: 12500000, total: 125000000 }
     TA: { A: 8750000,  B: 18229167, C: 14583333, D: 10937500, E: 5833333,  total: 58333333 }
-  catch_up_fee:                       # two past fee quarters at 2%: 20,000,000 x 0.5% x 2
+  catch_up_fee:                       # two past fee quarters at 2%: 20,000,000 x 0.5% x 2; a fund expense owed to the manager
     fee: 20000000
     gst: 2000000
     ritc: 1500000
     non_recoverable_gst: 500000
     owed_to_manager: 22000000
-  after_closing: every investor's drawn and undrawn percentages equal; capital in proportion in every vehicle
+  after_closing: every investor's drawn and undrawn percentages equal; capital and every allocated result account in proportion to commitment in every vehicle (full true-up)
 
 controls:
   - closing_self_approval_refused
